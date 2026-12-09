@@ -111,7 +111,7 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
     /// `amountOffset` is used to patch the calldata, which prevents generic
     /// bridge-allowlist entries (e.g. Wormhole executor selectors) from being
     /// misused as route continuations.
-    /// `refundPolicy` reuses the encoding introduced in #12:
+    /// `refundPolicy` encoding:
     ///   - `0`: selector cannot be invoked with hub-funded native value;
     ///     `hubContribution > 0` reverts.
     ///   - `HUB_REFUND_IMPLICIT`: bridge contract refunds unused native
