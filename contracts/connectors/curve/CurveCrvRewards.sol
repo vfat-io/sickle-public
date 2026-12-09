@@ -72,7 +72,7 @@ interface ICurveToken {
 /// than drifting, because `points_total` reads zero for an unfilled week and a
 /// zero weight contributes nothing. Measured against the real
 /// `claimable_tokens` on a frozen fork, where nothing else advances the
-/// controller (see CurveCrvRewards.t.sol):
+/// controller:
 ///
 ///   1 week   exact, to the wei
 ///   2 weeks  110 bps low
@@ -86,8 +86,8 @@ interface ICurveToken {
 ///
 /// Every failure mode here under-reports; none over-reports. Both unread
 /// mappings are non-negative and only ever remove weight, and an unfilled week
-/// contributes zero. That direction is deliberate -- see PangolinEarned, where
-/// reconstructing a reward formula overstated by 108x. A reward that reads low
+/// contributes zero. That direction is deliberate: reconstructing a reward
+/// formula can otherwise overstate claimable rewards. A reward that reads low
 /// is a display shortfall; one that reads high invites a strategy to act on
 /// rewards that are not there.
 library CurveCrvRewards {

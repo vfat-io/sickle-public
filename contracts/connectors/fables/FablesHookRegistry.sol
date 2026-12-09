@@ -10,7 +10,7 @@ import {
 } from "contracts/interfaces/external/fables/IFablesPoolRegistry.sol";
 
 /// @notice Resolves Fables ledger hooks to `FablesConnector` via the on-chain
-///         pool registry. New Fables markets resolve without a plan.json row.
+///         pool registry. New Fables markets resolve automatically.
 contract FablesHookRegistry is ICustomConnectorRegistry {
     IFablesPoolRegistry public immutable poolRegistry;
     FablesConnector public immutable fablesConnector;

@@ -112,7 +112,7 @@ contract EtherlinkLzWithdrawSender is Admin {
     /// the funds in the Eth Sickle. Live fee on Etherlink is currently 0
     /// but is owner-settable, so we hard-revert if it ever moves rather
     /// than racing the keeper. Bridge resumes once the fee is cleared, or
-    /// a fee-aware variant is added (see SignedIntentWithdrawDesign.md).
+    /// a fee-aware variant is added.
     error WithdrawalFeeActive();
     /// @dev Thrown when `setMinDeadlineBuffer` is called with a value that
     /// is not strictly greater than the current floor. The setter is
