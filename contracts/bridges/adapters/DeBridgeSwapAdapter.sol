@@ -3,7 +3,9 @@ pragma solidity ^0.8.17;
 import { SwapStep } from "contracts/dex/SwapTypes.sol";
 
 import { BridgeAdapterBase } from "./BridgeAdapterBase.sol";
-import { BridgeSwapReceiver } from "contracts/bridges/BridgeSwapReceiver.sol";
+import {
+    ILegacyBridgeSwapReceiver
+} from "contracts/bridges/interfaces/IBridgeSwapExecutor.sol";
 import { SwapRouter } from "contracts/SwapRouter.sol";
 import {
     IDeBridgeExternalCallExecutor
@@ -23,14 +25,14 @@ contract DeBridgeSwapAdapter is
     BridgeAdapterBase,
     IDeBridgeExternalCallExecutor
 {
-    BridgeSwapReceiver public immutable receiver;
+    ILegacyBridgeSwapReceiver public immutable receiver;
 
     constructor(
         address receiver_,
         address admin_,
         address guardian_
     ) BridgeAdapterBase(admin_, guardian_) {
-        receiver = BridgeSwapReceiver(payable(receiver_));
+        receiver = ILegacyBridgeSwapReceiver(receiver_);
     }
 
     /// @inheritdoc IDeBridgeExternalCallExecutor
@@ -47,9 +49,7 @@ contract DeBridgeSwapAdapter is
             uint256 minAmountOut,
             uint256 nativeGasDrop,
             uint256 swapDeadline
-        ) = abi.decode(
-            _payload, (SwapStep[], uint256, uint256, uint256)
-        );
+        ) = abi.decode(_payload, (SwapStep[], uint256, uint256, uint256));
         uint256 forwarded =
             _forwardAvailable(_token, address(receiver), _transferredAmount);
         receiver.executeSwap(

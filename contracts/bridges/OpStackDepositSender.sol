@@ -5,8 +5,8 @@ import { SafeTransferLib } from "solmate/utils/SafeTransferLib.sol";
 import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
 import { Admin } from "contracts/base/Admin.sol";
 import {
-    BridgeDepositStrategy
-} from "contracts/strategies/BridgeDepositStrategy.sol";
+    ILegacyBridgeDeposit
+} from "contracts/bridges/interfaces/ILegacyBridgeDeposit.sol";
 
 /// @notice Minimal slice of the OP-Stack `L1StandardBridge` ABI we call.
 interface IL1StandardBridge {
@@ -58,7 +58,6 @@ interface IL1StandardBridge {
 /// recipient as a caller-supplied argument.
 contract OpStackDepositSender is Admin {
     /// ERRORS ///
-
     error ZeroAddress();
     error ZeroAmount();
     error NotGuardianOrAdmin();
@@ -70,7 +69,7 @@ contract OpStackDepositSender is Admin {
     /// this event on `(destChainId, sickleOwner, intentId)` and replay the
     /// EIP-712 intent on the destination chain once the L2 token mint
     /// finalizes at `predictedSickle`.
-    /// @dev `paramsBlob` is `abi.encode(BridgeDepositStrategy.DepositParams)`
+    /// @dev `paramsBlob` is `abi.encode(ILegacyBridgeDeposit.DepositParams)`
     /// so keepers can `abi.decode` it without needing this contract's ABI.
     event OpStackDepositSent(
         uint64 indexed destChainId,
@@ -191,7 +190,7 @@ contract OpStackDepositSender is Admin {
         uint32 minGasLimit,
         address sickleOwner,
         uint256 amount,
-        BridgeDepositStrategy.DepositParams calldata params,
+        ILegacyBridgeDeposit.DepositParams calldata params,
         bytes32 intentId,
         uint256 deadline,
         bytes calldata signature

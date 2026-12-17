@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.17;
+import { Farm } from "contracts/structs/FarmStrategyStructs.sol";
+import { IBinDeposit } from "contracts/interfaces/IAutoDeposit.sol";
+import { BinAutoDepositRegistry } from "contracts/BinAutoDepositRegistry.sol";
+import { InvalidEntry } from "contracts/structs/AutoDepositStructs.sol";
 
 import { ILBPair } from "contracts/interfaces/external/lfj/ILBPair.sol";
 
@@ -8,11 +12,13 @@ import {
     SickleFactory,
     Sickle
 } from "contracts/modules/StrategyModule.sol";
+import { legValue } from "contracts/structs/StrategyBatchStructs.sol";
 import { ConnectorRegistry } from "contracts/ConnectorRegistry.sol";
 import { IBinFarmConnector } from "contracts/interfaces/IBinFarmConnector.sol";
 import { IFeesLib } from "contracts/interfaces/libraries/IFeesLib.sol";
 import { ITransferLib } from "contracts/interfaces/libraries/ITransferLib.sol";
 import { ISwapLib } from "contracts/interfaces/libraries/ISwapLib.sol";
+import { SwapParams } from "contracts/structs/SwapStructs.sol";
 import { IBinZapLib } from "contracts/interfaces/libraries/IBinZapLib.sol";
 import { LbTokenTransferLib } from "contracts/libraries/LbTokenTransferLib.sol";
 import { BinSettingsRegistry } from "contracts/BinSettingsRegistry.sol";
@@ -31,7 +37,8 @@ import {
     BinMove,
     SimpleBinHarvest,
     BinZapIn,
-    BinZapOut
+    BinZapOut,
+    BinRemoveLiquidity
 } from "contracts/structs/BinFarmStrategyStructs.sol";
 
 library BinFarmStrategyFees {
@@ -46,7 +53,7 @@ library BinFarmStrategyFees {
     bytes4 constant RebalanceHigh = bytes4(keccak256("RebalanceHighFee"));
 }
 
-contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
+contract BinFarmStrategy is StrategyModule, IBinDeposit, BinFarmStrategyEvents {
     struct CurrentBins {
         uint256[] ids;
         uint256[] amounts;
@@ -58,6 +65,7 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
     error ActiveIdOutsideBounds();
 
     struct Libraries {
+        BinAutoDepositRegistry autoDepositRegistry;
         ITransferLib transferLib;
         ISwapLib swapLib;
         IFeesLib feesLib;
@@ -71,6 +79,8 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
     IFeesLib private immutable feesLib;
     LbTokenTransferLib private immutable lbTokenTransferLib;
     BinSettingsRegistry public immutable binSettingsRegistry;
+    address public immutable strategyAddress;
+    BinAutoDepositRegistry public immutable autoDepositRegistry;
 
     constructor(
         SickleFactory factory,
@@ -78,12 +88,20 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         BinSettingsRegistry binSettingsRegistry_,
         Libraries memory libraries
     ) StrategyModule(factory, connectorRegistry) {
+        autoDepositRegistry = libraries.autoDepositRegistry;
+        if (
+            address(autoDepositRegistry) != address(0)
+                && (autoDepositRegistry.factory() != factory
+                    || autoDepositRegistry.connectorRegistry()
+                        != connectorRegistry)
+        ) revert InvalidEntry();
         binZapLib = libraries.binZapLib;
         swapLib = libraries.swapLib;
         transferLib = libraries.transferLib;
         feesLib = libraries.feesLib;
         lbTokenTransferLib = libraries.lbTokenTransferLib;
         binSettingsRegistry = binSettingsRegistry_;
+        strategyAddress = address(this);
     }
 
     modifier onlyApprovedFor(
@@ -117,18 +135,8 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         }
         Sickle sickle = getOrDeploySickle(msg.sender, approved, referralCode);
 
-        bytes4 fee = params.increase.zap.swaps.length > 0
-            ? BinFarmStrategyFees.Deposit
-            : bytes4(0);
-
-        _transferInTokens(sickle, params.increase, fee);
-
         (uint256[] memory mintedIds, uint256[] memory liquidityMinted) =
-            _zapInAndGetMinted(sickle, params.increase.zap, expectedBinIds);
-
-        if (params.farm.stakingContract != address(0)) {
-            _depositToFarm(sickle, params, mintedIds, liquidityMinted);
-        }
+            _depositCore(sickle, params, expectedBinIds);
 
         _setSettingsAfterMint(
             sickle,
@@ -142,13 +150,32 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
 
         _sweep(sickle, sweepTokens);
 
-        emit SickleDepositedBin(
+        _emitSickleDepositedBin(
+            sickle, params.lbPair, params.farm, mintedIds, liquidityMinted
+        );
+    }
+
+    function _depositCore(
+        Sickle sickle,
+        BinDeposit calldata params,
+        uint256[] calldata expectedBinIds
+    )
+        private
+        returns (uint256[] memory mintedIds, uint256[] memory liquidityMinted)
+    {
+        _transferInTokens(sickle, params.increase);
+
+        (mintedIds, liquidityMinted) =
+            _zapInAndGetMinted(sickle, params.increase.zap, expectedBinIds);
+
+        _farmLiquidityAction(
             sickle,
+            IBinFarmConnector.deposit.selector,
+            params.farm,
             params.lbPair,
-            params.farm.stakingContract,
-            params.farm.poolIndex,
             mintedIds,
-            liquidityMinted
+            liquidityMinted,
+            params.increase.extraData
         );
     }
 
@@ -187,30 +214,16 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         ) {
             revert InvalidParameters();
         }
-        bytes4 fee = params.zap.swaps.length > 0
-            ? BinFarmStrategyFees.Deposit
-            : bytes4(0);
-
-        if (!keeper) _transferInTokens(sickle, params, fee);
+        if (!keeper) _transferInTokens(sickle, params);
 
         (uint256[] memory mintedIds, uint256[] memory liquidityMinted) =
             _zapInAndGetMinted(sickle, params.zap, expectedBinIds);
 
-        if (keeper) {
-            binSettingsRegistry.validateMinted(
-                _binKey(sickle, position), mintedIds
-            );
-        } else {
-            binSettingsRegistry.includeAfterOwnerMint(
-                _binKey(sickle, position), mintedIds, liquidityMinted
-            );
-        }
+        _afterMint(sickle, position, mintedIds, liquidityMinted, keeper);
 
-        if (position.farm.stakingContract != address(0)) {
-            _depositToFarmDirect(
-                sickle, position, mintedIds, liquidityMinted, params.extraData
-            );
-        }
+        _depositToFarmDirect(
+            sickle, position, mintedIds, liquidityMinted, params.extraData
+        );
 
         _sweep(sickle, sweepTokens);
 
@@ -298,17 +311,10 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
             sweepTokens,
             BinFarmStrategyFees.Compound
         );
-        binSettingsRegistry.includeAfterOwnerMint(
-            _binKey(sickle, position), mintedIds, liquidityMinted
-        );
+        _afterMint(sickle, position, mintedIds, liquidityMinted, false);
 
-        emit SickleCompoundedBin(
-            sickle,
-            position.lbPair,
-            position.farm.stakingContract,
-            position.farm.poolIndex,
-            mintedIds,
-            liquidityMinted
+        _emitSickleCompoundedBin(
+            sickle, position.lbPair, position.farm, mintedIds, liquidityMinted
         );
     }
 
@@ -387,13 +393,8 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
                 != address(params.increase.zap.addLiquidityParams.lbPair)
         ) revert InvalidParameters();
         Sickle sickle = getSickle(msg.sender);
-        CurrentBins memory current;
-        (current.ids, current.amounts) = binSettingsRegistry.burnableBalances(
-            address(sickle), params.position.lbPair, params.currentIds
-        );
-        binSettingsRegistry.validateOwnerFullWithdrawal(
-            _binKey(sickle, params.position), current.ids, current.amounts
-        );
+        CurrentBins memory current =
+            _ownerCurrentBins(sickle, params.position, params.currentIds);
         (uint256[] memory mintedIds, uint256[] memory mintedAmounts) = _rebalance(
             sickle,
             params,
@@ -438,15 +439,13 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         (mintedIds, newAmounts) =
             _zapInAndGetMinted(sickle, params.increase.zap, newBinIds);
 
-        if (params.position.farm.stakingContract != address(0)) {
-            _depositToFarmDirect(
-                sickle,
-                params.position,
-                mintedIds,
-                newAmounts,
-                params.increase.extraData
-            );
-        }
+        _depositToFarmDirect(
+            sickle,
+            params.position,
+            mintedIds,
+            newAmounts,
+            params.increase.extraData
+        );
 
         _sweep(sickle, sweepTokens);
 
@@ -482,12 +481,8 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
             revert InvalidParameters();
         }
         Sickle sickle = getSickle(msg.sender);
-        (uint256[] memory ids, uint256[] memory amounts) = binSettingsRegistry.burnableBalances(
-            address(sickle), params.position.lbPair, params.currentIds
-        );
-        binSettingsRegistry.validateOwnerFullWithdrawal(
-            _binKey(sickle, params.position), ids, amounts
-        );
+        CurrentBins memory current =
+            _ownerCurrentBins(sickle, params.position, params.currentIds);
 
         _harvest(
             sickle, params.position, params.harvest, BinFarmStrategyFees.Harvest
@@ -496,8 +491,8 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         _withdraw(
             sickle,
             params.position,
-            ids,
-            amounts,
+            current.ids,
+            current.amounts,
             params.withdraw,
             _getRebalanceFee(params.position.lbPair),
             true
@@ -506,9 +501,7 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         (uint256[] memory mintedIds, uint256[] memory newAmounts) =
             _zapInAndGetMinted(sickle, params.deposit.increase.zap, newBinIds);
 
-        if (params.deposit.farm.stakingContract != address(0)) {
-            _depositToFarm(sickle, params.deposit, mintedIds, newAmounts);
-        }
+        _depositToFarm(sickle, params.deposit, mintedIds, newAmounts);
 
         _clearSettings(sickle, params.position);
         _setSettingsAfterMint(
@@ -523,7 +516,9 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
 
         _sweep(sickle, sweepTokens);
 
-        _emitMovedBin(sickle, params, ids, amounts, mintedIds, newAmounts);
+        _emitMovedBin(
+            sickle, params, current.ids, current.amounts, mintedIds, newAmounts
+        );
     }
 
     function _emitMovedBin(
@@ -591,13 +586,16 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
 
         Sickle sickle = getOrDeploySickle(msg.sender, approved, referralCode);
 
-        _transferInLbTokens(sickle, position.lbPair, binIds, binAmounts);
+        _singleMulticall(
+            sickle,
+            address(lbTokenTransferLib),
+            abi.encodeCall(
+                LbTokenTransferLib.transferLbTokensFromUser,
+                (position.lbPair, binIds, binAmounts)
+            )
+        );
 
-        if (position.farm.stakingContract != address(0)) {
-            _depositToFarmDirect(
-                sickle, position, binIds, binAmounts, extraData
-            );
-        }
+        _depositToFarmDirect(sickle, position, binIds, binAmounts, extraData);
 
         _setSettingsAfterMint(
             sickle,
@@ -636,12 +634,7 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
 
         Sickle sickle = getSickle(msg.sender);
 
-        if (position.farm.stakingContract != address(0)) {
-            _withdrawFromFarm(sickle, position, binIds, binAmounts, extraData);
-        }
-
-        _transferOutLbTokens(sickle, position.lbPair, binIds, binAmounts);
-        _clearSettings(sickle, position);
+        _returnBinShares(sickle, position, binIds, binAmounts, extraData);
 
         emit SickleWithdrewBin(
             sickle,
@@ -664,13 +657,9 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         if (binIds.length != binAmounts.length) revert ArrayLengthMismatch();
         Sickle sickle = getSickle(msg.sender);
         _simpleHarvest(sickle, position, harvestParams);
-        if (position.farm.stakingContract != address(0)) {
-            _withdrawFromFarm(
-                sickle, position, binIds, binAmounts, withdrawExtraData
-            );
-        }
-        _transferOutLbTokens(sickle, position.lbPair, binIds, binAmounts);
-        _clearSettings(sickle, position);
+        _returnBinShares(
+            sickle, position, binIds, binAmounts, withdrawExtraData
+        );
         emit SickleExitedBin(
             sickle,
             position.lbPair,
@@ -686,19 +675,36 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
 
     function depositFor(
         Sickle sickle,
-        BinPosition calldata position,
-        BinIncrease calldata params,
-        uint256[] calldata expectedBinIds,
-        address[] calldata sweepTokens
-    ) external onlyApprovedFor(sickle) {
-        BinKey memory key = _binKey(sickle, position);
-        binSettingsRegistry.validateDepositFor(key);
-        // Without an owner-controlled vault callback, keeper deposits may
-        // consume only tokens the owner has already placed in the Sickle.
-        if (params.tokensIn.length != 0 || params.amountsIn.length != 0) {
-            revert KeeperWalletPullNotAllowed();
+        uint256 id,
+        BinDeposit calldata params,
+        uint256[] calldata expectedBinIds
+    ) external override onlyApprovedFor(sickle) {
+        (BinSettings memory settings, address[] memory sweeps) =
+            autoDepositRegistry.beforeDeposit(sickle, id, params);
+        (uint256[] memory ids, uint256[] memory amounts) =
+            _depositCore(sickle, params, expectedBinIds);
+        binSettingsRegistry.setAfterMint(
+            BinKey(
+                sickle,
+                params.lbPair,
+                params.farm.stakingContract,
+                params.farm.poolIndex
+            ),
+            settings,
+            ids,
+            amounts
+        );
+        if (sweeps.length != 0) {
+            _singleMulticall(
+                sickle,
+                address(transferLib),
+                abi.encodeCall(ITransferLib.transferTokensToUser, (sweeps))
+            );
         }
-        _increase(sickle, position, params, expectedBinIds, sweepTokens, true);
+        autoDepositRegistry.afterDeposit(id, ids, amounts);
+        _emitSickleDepositedBin(
+            sickle, params.lbPair, params.farm, ids, amounts
+        );
     }
 
     function harvestFor(
@@ -733,14 +739,9 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
             sweepTokens,
             BinFarmStrategyFees.CompoundFor
         );
-        binSettingsRegistry.validateMinted(key, mintedIds);
-        emit SickleCompoundedBin(
-            sickle,
-            position.lbPair,
-            position.farm.stakingContract,
-            position.farm.poolIndex,
-            mintedIds,
-            mintedAmounts
+        _afterMint(sickle, position, mintedIds, mintedAmounts, true);
+        _emitSickleCompoundedBin(
+            sickle, position.lbPair, position.farm, mintedIds, mintedAmounts
         );
     }
 
@@ -755,15 +756,14 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
     ) external onlyApprovedFor(sickle) {
         if (binIds.length != binAmounts.length) revert ArrayLengthMismatch();
         BinKey memory key = _binKey(sickle, position);
-        (uint256[] memory ids, uint256[] memory amounts) = binSettingsRegistry.burnableBalances(
-            address(sickle), position.lbPair, binIds
-        );
-        binSettingsRegistry.validateExitFor(key, ids, amounts);
+        CurrentBins memory current =
+            _currentBins(sickle, position.lbPair, binIds);
+        binSettingsRegistry.validateExitFor(key, current.ids, current.amounts);
         _exit(
             sickle,
             position,
-            ids,
-            amounts,
+            current.ids,
+            current.amounts,
             harvestParams,
             withdrawParams,
             sweepTokens,
@@ -808,10 +808,8 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
                 != address(params.increase.zap.addLiquidityParams.lbPair)
         ) revert InvalidParameters();
         BinKey memory key = _binKey(sickle, params.position);
-        CurrentBins memory current;
-        (current.ids, current.amounts) = binSettingsRegistry.burnableBalances(
-            address(sickle), params.position.lbPair, params.currentIds
-        );
+        CurrentBins memory current =
+            _currentBins(sickle, params.position.lbPair, params.currentIds);
         uint64 shiftTarget = binSettingsRegistry.validateRebalanceFor(
             key,
             current.ids,
@@ -831,6 +829,47 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         binSettingsRegistry.updateRangeAfterRebalance(
             key, mintedIds, mintedAmounts, shiftTarget
         );
+    }
+
+    /// @dev Owner rebalances and moves withdraw every burnable bin in full,
+    /// including bins outside the recorded consent range.
+    function _ownerCurrentBins(
+        Sickle sickle,
+        BinPosition calldata position,
+        uint256[] calldata currentIds
+    ) private view returns (CurrentBins memory current) {
+        current = _currentBins(sickle, position.lbPair, currentIds);
+        binSettingsRegistry.validateOwnerFullWithdrawal(
+            _binKey(sickle, position), current.ids, current.amounts
+        );
+    }
+
+    /// @dev The Sickle's burnable share balances in the requested bins.
+    function _currentBins(
+        Sickle sickle,
+        ILBPair lbPair,
+        uint256[] calldata ids
+    ) private view returns (CurrentBins memory current) {
+        (current.ids, current.amounts) = binSettingsRegistry.burnableBalances(
+            address(sickle), lbPair, ids
+        );
+    }
+
+    /// @dev Keeper mints must stay inside the consent range; owner mints
+    /// extend it to cover the whole position.
+    function _afterMint(
+        Sickle sickle,
+        BinPosition calldata position,
+        uint256[] memory ids,
+        uint256[] memory amounts,
+        bool keeper
+    ) private {
+        BinKey memory key = _binKey(sickle, position);
+        if (keeper) {
+            binSettingsRegistry.validateMinted(key, ids);
+        } else {
+            binSettingsRegistry.includeAfterOwnerMint(key, ids, amounts);
+        }
     }
 
     function _binKey(
@@ -871,17 +910,19 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
 
     function _transferInTokens(
         Sickle sickle,
-        BinIncrease calldata params,
-        bytes4 fee
+        BinIncrease calldata params
     ) private {
+        bytes4 fee = params.zap.swaps.length > 0
+            ? BinFarmStrategyFees.Deposit
+            : bytes4(0);
         _singleMulticallValue(
             sickle,
             address(transferLib),
             abi.encodeCall(
                 ITransferLib.transferTokensFromUser,
-                (params.tokensIn, params.amountsIn, address(this), fee)
+                (params.tokensIn, params.amountsIn, strategyAddress, fee)
             ),
-            msg.value
+            legValue(strategyAddress, params.tokensIn, params.amountsIn)
         );
     }
 
@@ -894,20 +935,24 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         uint256[] calldata expectedBinIds
     ) private returns (uint256[] memory mintedIds, uint256[] memory minted) {
         if (zap.swaps.length > 0) {
-            _singleMulticall(
-                sickle,
-                address(swapLib),
-                abi.encodeCall(ISwapLib.swapMultiple, (zap.swaps))
-            );
+            _singleMulticall(sickle, address(swapLib), _swapCall(zap.swaps));
         }
 
         ILBPair lbPair = zap.addLiquidityParams.lbPair;
-        mintedIds = _idsAtActiveId(
-            lbPair.getActiveId(), zap.addLiquidityParams.deltaIds
-        );
-        uint256[] memory beforeBalances = new uint256[](mintedIds.length);
-        for (uint256 i; i < mintedIds.length; ++i) {
-            beforeBalances[i] = lbPair.balanceOf(address(sickle), mintedIds[i]);
+        int256 activeId = int256(uint256(lbPair.getActiveId()));
+        int256[] calldata deltaIds = zap.addLiquidityParams.deltaIds;
+        mintedIds = new uint256[](deltaIds.length);
+        // Validate every bin ID before the first balance read.
+        for (uint256 i; i < deltaIds.length; ++i) {
+            int256 id = activeId + deltaIds[i];
+            if (id < 0 || id > int256(uint256(type(uint24).max))) {
+                revert InvalidParameters();
+            }
+            mintedIds[i] = uint256(id);
+        }
+        uint256[] memory beforeBalances = new uint256[](deltaIds.length);
+        for (uint256 i; i < deltaIds.length; ++i) {
+            beforeBalances[i] = _shares(lbPair, sickle, mintedIds[i]);
         }
 
         _singleMulticall(
@@ -921,63 +966,51 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
 
         minted = new uint256[](mintedIds.length);
         for (uint256 i; i < mintedIds.length; ++i) {
-            minted[i] = lbPair.balanceOf(address(sickle), mintedIds[i])
-                - beforeBalances[i];
+            minted[i] =
+                _shares(lbPair, sickle, mintedIds[i]) - beforeBalances[i];
         }
     }
 
-    function _idsAtActiveId(
-        uint256 activeId,
-        int256[] calldata deltaIds
-    ) private pure returns (uint256[] memory ids) {
-        ids = new uint256[](deltaIds.length);
-        for (uint256 i; i < deltaIds.length; ++i) {
-            int256 id = int256(activeId) + deltaIds[i];
-            if (id < 0 || id > int256(uint256(type(uint24).max))) {
-                revert InvalidParameters();
-            }
-            ids[i] = uint256(id);
-        }
-    }
-
-    function _zapOut(
+    function _shares(
+        ILBPair lbPair,
         Sickle sickle,
-        BinZapOut memory zap
-    ) private {
-        _singleMulticall(
-            sickle, address(binZapLib), abi.encodeCall(IBinZapLib.zapOut, (zap))
-        );
+        uint256 id
+    ) private view returns (uint256) {
+        return lbPair.balanceOf(address(sickle), id);
     }
 
     function _depositToFarm(
         Sickle sickle,
-        BinDeposit calldata params,
+        BinDeposit calldata p,
         uint256[] memory ids,
         uint256[] memory amounts
     ) private {
-        BinPosition memory position =
-            BinPosition({ farm: params.farm, lbPair: params.lbPair });
-        _depositToFarmDirect(
-            sickle, position, ids, amounts, params.increase.extraData
+        _farmLiquidityAction(
+            sickle,
+            IBinFarmConnector.deposit.selector,
+            p.farm,
+            p.lbPair,
+            ids,
+            amounts,
+            p.increase.extraData
         );
     }
 
     function _depositToFarmDirect(
         Sickle sickle,
-        BinPosition memory position,
+        BinPosition calldata position,
         uint256[] memory ids,
         uint256[] memory amounts,
-        bytes memory extraData
+        bytes calldata extraData
     ) private {
-        address farmConnector =
-            connectorRegistry.connectorOf(position.farm.stakingContract);
-
-        _singleMulticall(
+        _farmLiquidityAction(
             sickle,
-            farmConnector,
-            abi.encodeCall(
-                IBinFarmConnector.deposit, (position, ids, amounts, extraData)
-            )
+            IBinFarmConnector.deposit.selector,
+            position.farm,
+            position.lbPair,
+            ids,
+            amounts,
+            extraData
         );
     }
 
@@ -988,14 +1021,32 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         uint256[] memory amounts,
         bytes calldata extraData
     ) private {
-        address farmConnector =
-            connectorRegistry.connectorOf(position.farm.stakingContract);
+        _farmLiquidityAction(
+            sickle,
+            IBinFarmConnector.withdraw.selector,
+            position.farm,
+            position.lbPair,
+            ids,
+            amounts,
+            extraData
+        );
+    }
 
+    function _farmLiquidityAction(
+        Sickle sickle,
+        bytes4 selector,
+        Farm calldata farm,
+        ILBPair pair,
+        uint256[] memory ids,
+        uint256[] memory amounts,
+        bytes calldata extraData
+    ) private {
+        if (farm.stakingContract == address(0)) return;
         _singleMulticall(
             sickle,
-            farmConnector,
-            abi.encodeCall(
-                IBinFarmConnector.withdraw, (position, ids, amounts, extraData)
+            _farmConnector(farm.stakingContract),
+            abi.encodeWithSelector(
+                selector, BinPosition(farm, pair), ids, amounts, extraData
             )
         );
     }
@@ -1012,42 +1063,44 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         if (binIds.length != binAmounts.length) {
             revert ArrayLengthMismatch();
         }
-        BinZapOut memory zap = params.zap;
-        if (
-            address(position.lbPair)
-                != address(zap.removeLiquidityParams.lbPair)
-        ) {
+        BinRemoveLiquidity calldata remove = params.zap.removeLiquidityParams;
+        if (address(position.lbPair) != address(remove.lbPair)) {
             revert InvalidParameters();
         }
-        if (useCurrentAmounts) {
-            zap.removeLiquidityParams.ids = binIds;
-            zap.removeLiquidityParams.amounts = binAmounts;
-        } else {
-            if (
-                keccak256(abi.encode(binIds, binAmounts))
-                    != keccak256(
-                        abi.encode(
-                            zap.removeLiquidityParams.ids,
-                            zap.removeLiquidityParams.amounts
-                        )
-                    )
-            ) revert InvalidParameters();
-        }
+        // Owner calldata must name the same shares twice. Keeper and full
+        // owner withdrawals pass the registry's current balances instead.
+        if (
+            !useCurrentAmounts
+                && (!_sameAmounts(binIds, remove.ids)
+                    || !_sameAmounts(binAmounts, remove.amounts))
+        ) revert InvalidParameters();
 
-        if (position.farm.stakingContract != address(0)) {
-            _withdrawFromFarm(
-                sickle, position, binIds, binAmounts, params.extraData
-            );
-        }
-
-        _zapOut(sickle, zap);
+        _withdrawFromFarm(
+            sickle, position, binIds, binAmounts, params.extraData
+        );
 
         _singleMulticall(
             sickle,
-            address(feesLib),
+            address(binZapLib),
             abi.encodeCall(
-                IFeesLib.chargeFees, (address(this), fee, params.tokensOut)
+                IBinZapLib.zapOut,
+                (BinZapOut(
+                        BinRemoveLiquidity(
+                            remove.lbPair,
+                            remove.tokenX,
+                            remove.tokenY,
+                            binIds,
+                            binAmounts,
+                            remove.amountXMin,
+                            remove.amountYMin
+                        ),
+                        params.zap.swaps
+                    ))
             )
+        );
+
+        _singleMulticall(
+            sickle, address(feesLib), _chargeFees(fee, params.tokensOut)
         );
     }
 
@@ -1090,24 +1143,19 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         BinHarvest calldata params,
         bytes4 fee
     ) private {
-        address farmConnector =
-            connectorRegistry.connectorOf(position.farm.stakingContract);
+        address farmConnector = _farmConnector(position.farm.stakingContract);
 
         address[] memory targets = new address[](3);
         bytes[] memory data = new bytes[](3);
 
         targets[0] = farmConnector;
-        data[0] = abi.encodeCall(
-            IBinFarmConnector.claim, (position, params.harvest.extraData)
-        );
+        data[0] = _claimCall(position, params.harvest.extraData);
 
         targets[1] = address(swapLib);
-        data[1] = abi.encodeCall(ISwapLib.swapMultiple, (params.swaps));
+        data[1] = _swapCall(params.swaps);
 
         targets[2] = address(feesLib);
-        data[2] = abi.encodeCall(
-            IFeesLib.chargeFees, (address(this), fee, params.outputTokens)
-        );
+        data[2] = _chargeFees(fee, params.outputTokens);
 
         sickle.multicall(targets, data);
     }
@@ -1118,23 +1166,45 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         SimpleBinHarvest calldata params,
         bytes4 fee
     ) private {
-        address farmConnector =
-            connectorRegistry.connectorOf(position.farm.stakingContract);
+        address farmConnector = _farmConnector(position.farm.stakingContract);
 
         address[] memory targets = new address[](2);
         bytes[] memory data = new bytes[](2);
 
         targets[0] = farmConnector;
-        data[0] = abi.encodeCall(
-            IBinFarmConnector.claim, (position, params.extraData)
-        );
+        data[0] = _claimCall(position, params.extraData);
 
         targets[1] = address(feesLib);
-        data[1] = abi.encodeCall(
-            IFeesLib.chargeFees, (address(this), fee, params.rewardTokens)
-        );
+        data[1] = _chargeFees(fee, params.rewardTokens);
 
         sickle.multicall(targets, data);
+    }
+
+    function _farmConnector(
+        address stakingContract
+    ) private view returns (address) {
+        return connectorRegistry.connectorOf(stakingContract);
+    }
+
+    function _claimCall(
+        BinPosition calldata position,
+        bytes calldata extraData
+    ) private pure returns (bytes memory) {
+        return abi.encodeCall(IBinFarmConnector.claim, (position, extraData));
+    }
+
+    function _swapCall(
+        SwapParams[] calldata swaps
+    ) private pure returns (bytes memory) {
+        return abi.encodeCall(ISwapLib.swapMultiple, (swaps));
+    }
+
+    function _chargeFees(
+        bytes4 fee,
+        address[] calldata tokens
+    ) private view returns (bytes memory) {
+        return
+            abi.encodeCall(IFeesLib.chargeFees, (strategyAddress, fee, tokens));
     }
 
     function _compound(
@@ -1159,15 +1229,13 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         (mintedIds, liquidityMinted) =
             _zapInAndGetMinted(sickle, params.zap, expectedBinIds);
 
-        if (position.farm.stakingContract != address(0)) {
-            _depositToFarmDirect(
-                sickle,
-                position,
-                mintedIds,
-                liquidityMinted,
-                params.depositExtraData
-            );
-        }
+        _depositToFarmDirect(
+            sickle,
+            position,
+            mintedIds,
+            liquidityMinted,
+            params.depositExtraData
+        );
 
         _sweep(sickle, sweepTokens);
     }
@@ -1183,36 +1251,24 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         );
     }
 
-    function _transferInLbTokens(
+    /// @dev Unstake if needed, then send the shares to the owner.
+    function _returnBinShares(
         Sickle sickle,
-        ILBPair lbPair,
+        BinPosition calldata position,
         uint256[] calldata ids,
-        uint256[] calldata amounts
+        uint256[] calldata amounts,
+        bytes calldata extraData
     ) private {
-        _singleMulticall(
-            sickle,
-            address(lbTokenTransferLib),
-            abi.encodeCall(
-                LbTokenTransferLib.transferLbTokensFromUser,
-                (lbPair, ids, amounts)
-            )
-        );
-    }
-
-    function _transferOutLbTokens(
-        Sickle sickle,
-        ILBPair lbPair,
-        uint256[] calldata ids,
-        uint256[] calldata amounts
-    ) private {
+        _withdrawFromFarm(sickle, position, ids, amounts, extraData);
         _singleMulticall(
             sickle,
             address(lbTokenTransferLib),
             abi.encodeCall(
                 LbTokenTransferLib.transferLbTokensToUser,
-                (lbPair, ids, amounts)
+                (position.lbPair, ids, amounts)
             )
         );
+        _clearSettings(sickle, position);
     }
 
     function _singleMulticall(
@@ -1243,5 +1299,40 @@ contract BinFarmStrategy is StrategyModule, BinFarmStrategyEvents {
         if (binStep <= 5) return BinFarmStrategyFees.RebalanceLow;
         if (binStep <= 30) return BinFarmStrategyFees.RebalanceMid;
         return BinFarmStrategyFees.RebalanceHigh;
+    }
+
+    function _sameAmounts(
+        uint256[] memory a,
+        uint256[] calldata b
+    ) private pure returns (bool) {
+        if (a.length != b.length) return false;
+        for (uint256 i; i < a.length; ++i) {
+            if (a[i] != b[i]) return false;
+        }
+        return true;
+    }
+
+    function _emitSickleCompoundedBin(
+        Sickle sickle,
+        ILBPair pair,
+        Farm calldata farm,
+        uint256[] memory ids,
+        uint256[] memory amounts
+    ) private {
+        emit SickleCompoundedBin(
+            sickle, pair, farm.stakingContract, farm.poolIndex, ids, amounts
+        );
+    }
+
+    function _emitSickleDepositedBin(
+        Sickle sickle,
+        ILBPair pair,
+        Farm calldata farm,
+        uint256[] memory ids,
+        uint256[] memory amounts
+    ) private {
+        emit SickleDepositedBin(
+            sickle, pair, farm.stakingContract, farm.poolIndex, ids, amounts
+        );
     }
 }

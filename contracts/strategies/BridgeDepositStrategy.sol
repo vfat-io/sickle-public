@@ -12,6 +12,12 @@ import { GuardianAdmin } from "contracts/base/GuardianAdmin.sol";
 import { IFarmConnector, Farm } from "contracts/interfaces/IFarmConnector.sol";
 import { INftFarmConnector } from "contracts/interfaces/INftFarmConnector.sol";
 import {
+    IPositionSettingsRegistry
+} from "contracts/interfaces/IPositionSettingsRegistry.sol";
+import {
+    IPositionSettingsLib
+} from "contracts/interfaces/libraries/IPositionSettingsLib.sol";
+import {
     INftLiquidityConnector
 } from "contracts/interfaces/INftLiquidityConnector.sol";
 import { IFeesLib } from "contracts/interfaces/libraries/IFeesLib.sol";
@@ -35,6 +41,9 @@ import {
 import { ZapIn } from "contracts/structs/ZapStructs.sol";
 import { NftZapIn } from "contracts/structs/NftZapStructs.sol";
 import { NftPosition } from "contracts/structs/NftFarmStrategyStructs.sol";
+import {
+    PositionSettings
+} from "contracts/structs/PositionSettingsStructs.sol";
 import { EIP712 } from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
@@ -77,6 +86,8 @@ contract BridgeDepositStrategy is
     error NativeGasDropTokenNotWrappedNative();
     error NativeGasDropExceedsAmount();
     error NativeGasDropTokenConflicts();
+    error IncompleteFarmSettings();
+    error FarmDepositSettingsUnavailable();
 
     /// EVENTS ///
 
@@ -108,20 +119,16 @@ contract BridgeDepositStrategy is
     /// ENUMS ///
 
     enum DepositMode {
-        /// ERC20 farm, new position (FarmStrategy.deposit pattern).
-        /// NOTE: In the bridge context FarmDeposit and FarmIncrease share
-        /// the same execution path because the Sickle must already exist
-        /// (tokens are bridged into it) and position settings are managed
-        /// by the source-chain transaction.  The two variants are kept
-        /// for frontend / intent semantics and parity with the NFT modes.
+        /// Legacy ERC20 new deposit. Leaves destination settings unchanged.
         FarmDeposit,
-        /// ERC20 farm, existing position (FarmStrategy.increase pattern).
-        /// See FarmDeposit note — execution is identical.
+        /// ERC20 increase. Leaves destination settings unchanged.
         FarmIncrease,
         /// NFT farm, new position (NftFarmStrategy.deposit pattern)
         NftDeposit,
         /// NFT farm, existing position (NftFarmStrategy.increase pattern)
-        NftIncrease
+        NftIncrease,
+        /// ERC20 new deposit with a settings write on the destination.
+        FarmDepositWithSettings
     }
 
     /// STRUCTS ///
@@ -134,6 +141,11 @@ contract BridgeDepositStrategy is
         IZapLib zapLib;
         INftZapLib nftZapLib;
         INftSettingsLib nftSettingsLib;
+    }
+
+    struct FarmSettings {
+        IPositionSettingsLib settingsLib;
+        IPositionSettingsRegistry registry;
     }
 
     struct DepositParams {
@@ -155,6 +167,8 @@ contract BridgeDepositStrategy is
         uint256 nativeGasDrop;
         Farm farm;
         ZapIn zap;
+        /// @dev Farm connector data, except in FarmDepositWithSettings mode,
+        /// where this is abi.encode(connectorExtraData, positionSettings).
         bytes extraData;
         address[] sweepTokens;
         NftDepositParams nftParams;
@@ -224,6 +238,8 @@ contract BridgeDepositStrategy is
     INftSettingsLib public immutable nftSettingsLib;
 
     INftSettingsRegistry public immutable nftSettingsRegistry;
+    IPositionSettingsLib public immutable positionSettingsLib;
+    IPositionSettingsRegistry public immutable positionSettingsRegistry;
 
     address public immutable strategyAddress;
     bool public paused;
@@ -240,6 +256,7 @@ contract BridgeDepositStrategy is
         ConnectorRegistry connectorRegistry_,
         Libraries memory libraries,
         INftSettingsRegistry nftSettingsRegistry_,
+        FarmSettings memory farmSettings,
         address admin_,
         address guardian_
     )
@@ -255,6 +272,12 @@ contract BridgeDepositStrategy is
         feesLib = libraries.feesLib;
         nftSettingsLib = libraries.nftSettingsLib;
         nftSettingsRegistry = nftSettingsRegistry_;
+        if (
+            (address(farmSettings.settingsLib) == address(0))
+                != (address(farmSettings.registry) == address(0))
+        ) revert IncompleteFarmSettings();
+        positionSettingsLib = farmSettings.settingsLib;
+        positionSettingsRegistry = farmSettings.registry;
         strategyAddress = address(this);
     }
 
@@ -341,6 +364,13 @@ contract BridgeDepositStrategy is
     /// @notice Enumerate the currently-allowed adapters.
     function adapters() external view returns (address[] memory) {
         return _adapters;
+    }
+
+    /// @notice Whether this strategy is configured for FarmDepositWithSettings.
+    function supportsFarmDepositSettings() public view returns (bool) {
+        return address(positionSettingsLib) != address(0)
+            && factory.registry()
+                .isWhitelistedTarget(address(positionSettingsLib));
     }
 
     /// ADAPTER ENTRY POINT ///
@@ -903,6 +933,7 @@ contract BridgeDepositStrategy is
         if (
             params.mode == DepositMode.FarmDeposit
                 || params.mode == DepositMode.FarmIncrease
+                || params.mode == DepositMode.FarmDepositWithSettings
         ) {
             _validateZapAmounts(params.zap);
             _executeFarmDeposit(sickle, token, depositAmount, params);
@@ -1002,16 +1033,33 @@ contract BridgeDepositStrategy is
 
     /// @dev ERC20 farm deposit/increase: fees → zapIn →
     /// farmConnector.deposit
-    ///      [→ sweep]
+    ///      [→ sweep] [→ setPositionSettings for FarmDepositWithSettings]
     function _executeFarmDeposit(
         Sickle sickle,
         address token,
         uint256 amount,
         DepositParams memory params
     ) internal {
-        uint256 len = params.sweepTokens.length > 0 ? 4 : 3;
+        bool sweep = params.sweepTokens.length > 0;
+        bool writeSettings = params.mode == DepositMode.FarmDepositWithSettings;
+        uint256 len = 3 + (sweep ? 1 : 0) + (writeSettings ? 1 : 0);
         address[] memory targets = new address[](len);
         bytes[] memory data = new bytes[](len);
+
+        bytes memory connectorExtraData = params.extraData;
+        if (writeSettings) {
+            if (!supportsFarmDepositSettings()) {
+                revert FarmDepositSettingsUnavailable();
+            }
+            PositionSettings memory settings;
+            (connectorExtraData, settings) =
+                abi.decode(params.extraData, (bytes, PositionSettings));
+            targets[len - 1] = address(positionSettingsLib);
+            data[len - 1] = abi.encodeCall(
+                IPositionSettingsLib.setPositionSettings,
+                (positionSettingsRegistry, params.farm, settings)
+            );
+        }
 
         targets[0] = address(feesLib);
         data[0] = abi.encodeCall(
@@ -1028,11 +1076,11 @@ contract BridgeDepositStrategy is
             (
                 params.farm,
                 params.zap.addLiquidityParams.lpToken,
-                params.extraData
+                connectorExtraData
             )
         );
 
-        if (params.sweepTokens.length > 0) {
+        if (sweep) {
             targets[3] = address(transferLib);
             data[3] = abi.encodeCall(
                 ITransferLib.transferTokensToUser, (params.sweepTokens)

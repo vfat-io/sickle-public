@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.17;
 
-import { INonfungiblePositionManager } from
-    "contracts/interfaces/external/uniswap/INonfungiblePositionManager.sol";
-import { IUniswapV3Pool } from
-    "contracts/interfaces/external/uniswap/IUniswapV3Pool.sol";
+import {
+    INonfungiblePositionManager
+} from "contracts/interfaces/external/uniswap/INonfungiblePositionManager.sol";
+import {
+    IUniswapV3Pool
+} from "contracts/interfaces/external/uniswap/IUniswapV3Pool.sol";
 
 import { Sickle } from "contracts/Sickle.sol";
 import { RewardConfig } from "contracts/structs/PositionSettingsStructs.sol";
@@ -56,7 +58,8 @@ struct ExitConfig {
  * migrated with the position on rebalance, but NO execution path reads them.
  * `validateRebalanceFor` checks only the trigger and cutoff ticks;
  * `ShiftMath`'s pre- and post-mint checks bind the destination manager, pool
- * and — in shift mode — the exact tick range. The swap minimums that actually
+ * and — in shift mode — the exact tick range. The swap minimums that
+ * actually
  * bound a rebalance are the keeper's own `minAmountOut` and mint minimums, and
  * `AggregatorConnector` compares the returned amount against the same
  * keeper-supplied calldata. A replacement position can therefore satisfy every
@@ -103,5 +106,8 @@ struct NftSettings {
     bool autoExit;
     ExitConfig exitConfig;
     bytes extraData;
+    /// @dev Retired top-up flag, retained for registry wire/storage
+    /// compatibility.
+    /// AutoDeposit orders do not read it.
     bool autoDeposit;
 }

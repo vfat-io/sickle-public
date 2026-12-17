@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.17;
 
+import {
+    IPositionLifecycleRelay
+} from "contracts/interfaces/IPositionLifecycleRelay.sol";
+import { PositionRef } from "contracts/structs/PositionModuleStructs.sol";
+import { PositionKinds } from "contracts/positions/PositionKinds.sol";
+
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { Sickle } from "contracts/Sickle.sol";
 import {
@@ -41,8 +47,9 @@ import {
     AeroMigrationDestination
 } from "contracts/structs/AeroMigrationSettingsStructs.sol";
 
-/// @notice Fixed helper called normally for preflight and delegated only by
-/// the owner's Sickle for typed module writes. All dependencies are immutable.
+/// @notice Preserves legacy settings and, when a relay is configured, position
+/// policy across Aero migrations. Preflight is called directly and settings
+/// writes execute in the owner's Sickle.
 contract AeroMigrationSettingsLib {
     uint256 public constant NO_COMPOUND_TARGET = type(uint256).max;
     uint256 public constant MAX_COMPOUND_MEMBERS = 20;
@@ -50,6 +57,7 @@ contract AeroMigrationSettingsLib {
     ExitDelaySettingsRegistry public immutable exitDelaySettingsRegistry;
     MultiCompoundSettingsRegistry public immutable
         multiCompoundSettingsRegistry;
+    IPositionLifecycleRelay public immutable lifecycleRelay;
 
     error InvalidConfiguration();
     error InvalidSettingsPlan();
@@ -66,7 +74,8 @@ contract AeroMigrationSettingsLib {
     constructor(
         CrossFarmMoveStrategy move_,
         ExitDelaySettingsRegistry exitDelay_,
-        MultiCompoundSettingsRegistry multiCompound_
+        MultiCompoundSettingsRegistry multiCompound_,
+        IPositionLifecycleRelay lifecycleRelay_
     ) {
         if (
             address(move_).code.length == 0
@@ -83,9 +92,16 @@ contract AeroMigrationSettingsLib {
                 || multiCompound_.nftSettingsRegistry()
                     != address(move_.nftSettingsRegistry())
         ) revert InvalidConfiguration();
+        if (
+            address(lifecycleRelay_) != address(0)
+                && address(lifecycleRelay_).code.length == 0
+        ) {
+            revert InvalidConfiguration();
+        }
         moveStrategy = move_;
         exitDelaySettingsRegistry = exitDelay_;
         multiCompoundSettingsRegistry = multiCompound_;
+        lifecycleRelay = lifecycleRelay_;
     }
 
     function prepare(
@@ -366,6 +382,70 @@ contract AeroMigrationSettingsLib {
         }
         _migrateSources(sickle, sources, destinations, targets);
         _recordTargets(sickle, sources, destinations);
+        if (address(lifecycleRelay) != address(0)) {
+            _relay(sources, destinations);
+        }
+    }
+
+    /// @dev Each source's policy moves to its destination NFT; each distinct
+    /// old destination group follows to its new destination, as
+    /// _recordTargets records it in the legacy registry.
+    function _relay(
+        AeroMigrationSource[] calldata sources,
+        AeroMigrationDestination[] calldata destinations
+    ) private {
+        for (uint256 i; i < sources.length; ++i) {
+            lifecycleRelay.relayMoved(
+                _sourceRef(sources[i]),
+                PositionRef(
+                    PositionKinds.NFT,
+                    abi.encode(
+                        NftPosition(
+                            destinations[i].farm,
+                            destinations[i].key.nftManager,
+                            destinations[i].key.tokenId
+                        )
+                    )
+                ),
+                bytes32(0),
+                bytes32(0)
+            );
+        }
+        for (uint256 i; i < sources.length; ++i) {
+            bool seen;
+            for (uint256 j; j < i; ++j) {
+                if (_sameTarget(_oldTarget(sources[i]), _oldTarget(sources[j])))
+                {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                lifecycleRelay.relayRetarget(
+                    _legacyTargetId(_oldTarget(sources[i])),
+                    _legacyTargetId(_newTarget(destinations[i]))
+                );
+            }
+        }
+    }
+
+    function _sourceRef(
+        AeroMigrationSource calldata source
+    ) private pure returns (PositionRef memory) {
+        if (address(source.nft) == address(0)) {
+            return PositionRef(PositionKinds.FARM, abi.encode(source.farm));
+        }
+        return PositionRef(
+            PositionKinds.NFT,
+            abi.encode(NftPosition(source.farm, source.nft, source.tokenId))
+        );
+    }
+
+    /// @dev FarmPositionModule's and NftPositionModule's destination id.
+    function _legacyTargetId(
+        CompoundTarget memory target
+    ) private pure returns (bytes32) {
+        return keccak256(abi.encode(PositionKinds.LEGACY_TARGET, target));
     }
 
     function _recordTargets(

@@ -16,4 +16,8 @@ interface ICurveChildGaugeFactory {
     function mint(
         address gauge
     ) external;
+
+    /// @notice The CRV this factory mints. Only the current (2.x) factory
+    /// exposes it; the legacy factory keeps CRV as an unexposed immutable.
+    function crv() external view returns (address);
 }

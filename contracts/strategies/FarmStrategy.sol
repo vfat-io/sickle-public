@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.17;
+import { IFarmDeposit } from "contracts/interfaces/IAutoDeposit.sol";
+
+import {
+    PositionAutoDepositRegistry
+} from "contracts/PositionAutoDepositRegistry.sol";
+
+import { InvalidEntry } from "contracts/structs/AutoDepositStructs.sol";
 
 import {
     StrategyModule,
@@ -7,6 +14,11 @@ import {
     Sickle,
     ConnectorRegistry
 } from "contracts/modules/StrategyModule.sol";
+import {
+    isNativeDepositToken,
+    legValue
+} from "contracts/structs/StrategyBatchStructs.sol";
+import { MsgValueModule } from "contracts/modules/MsgValueModule.sol";
 import { IFarmConnector } from "contracts/interfaces/IFarmConnector.sol";
 import {
     Farm,
@@ -21,12 +33,14 @@ import {
 import { IFeesLib } from "contracts/interfaces/libraries/IFeesLib.sol";
 import { ISwapLib } from "contracts/interfaces/libraries/ISwapLib.sol";
 import { ITransferLib } from "contracts/interfaces/libraries/ITransferLib.sol";
-import { IPositionSettingsLib } from
-    "contracts/interfaces/libraries/IPositionSettingsLib.sol";
+import {
+    IPositionSettingsLib
+} from "contracts/interfaces/libraries/IPositionSettingsLib.sol";
 import { IZapLib } from "contracts/interfaces/libraries/IZapLib.sol";
 import { IAutomation } from "contracts/interfaces/IAutomation.sol";
-import { IPositionSettingsRegistry } from
-    "contracts/interfaces/IPositionSettingsRegistry.sol";
+import {
+    IPositionSettingsRegistry
+} from "contracts/interfaces/IPositionSettingsRegistry.sol";
 import {
     PositionKey,
     PositionSettings
@@ -42,8 +56,14 @@ library FarmStrategyFees {
     bytes4 constant CompoundFor = bytes4(keccak256("FarmCompoundForFee"));
 }
 
-contract FarmStrategy is StrategyModule, IAutomation, FarmStrategyEvents {
+contract FarmStrategy is
+    StrategyModule,
+    IFarmDeposit,
+    IAutomation,
+    FarmStrategyEvents
+{
     struct Libraries {
+        PositionAutoDepositRegistry autoDepositRegistry;
         ITransferLib transferLib;
         ISwapLib swapLib;
         IFeesLib feesLib;
@@ -61,12 +81,21 @@ contract FarmStrategy is StrategyModule, IAutomation, FarmStrategyEvents {
 
     address public immutable strategyAddress;
 
+    PositionAutoDepositRegistry public immutable autoDepositRegistry;
+
     constructor(
         SickleFactory factory,
         ConnectorRegistry connectorRegistry,
         Libraries memory libraries,
         IPositionSettingsRegistry _positionSettingsRegistry
     ) StrategyModule(factory, connectorRegistry) {
+        autoDepositRegistry = libraries.autoDepositRegistry;
+        if (
+            address(autoDepositRegistry) != address(0)
+                && (autoDepositRegistry.factory() != factory
+                    || autoDepositRegistry.connectorRegistry()
+                        != connectorRegistry)
+        ) revert InvalidEntry();
         zapLib = libraries.zapLib;
         swapLib = libraries.swapLib;
         transferLib = libraries.transferLib;
@@ -96,8 +125,20 @@ contract FarmStrategy is StrategyModule, IAutomation, FarmStrategyEvents {
         address approved,
         bytes32 referralCode
     ) public payable {
-        Sickle sickle = getOrDeploySickle(msg.sender, approved, referralCode);
+        _deposit(
+            getOrDeploySickle(msg.sender, approved, referralCode),
+            params,
+            positionSettings,
+            sweepTokens
+        );
+    }
 
+    function _deposit(
+        Sickle sickle,
+        DepositParams calldata params,
+        PositionSettings memory positionSettings,
+        address[] memory sweepTokens
+    ) private {
         bytes4 fee =
             params.zap.swaps.length > 0 ? FarmStrategyFees.Deposit : bytes4(0);
 
@@ -251,6 +292,9 @@ contract FarmStrategy is StrategyModule, IAutomation, FarmStrategyEvents {
         address approved,
         bytes32 referralCode
     ) public payable {
+        if (msg.value != 0 && !isNativeDepositToken(params.lpToken)) {
+            revert MsgValueModule.IncorrectMsgValue();
+        }
         Sickle sickle = getOrDeploySickle(msg.sender, approved, referralCode);
 
         _simpleIncrease(sickle, params);
@@ -498,7 +542,7 @@ contract FarmStrategy is StrategyModule, IAutomation, FarmStrategyEvents {
     function _setPositionSettings(
         Sickle sickle,
         Farm calldata farm,
-        PositionSettings calldata settings
+        PositionSettings memory settings
     ) private {
         address[] memory targets = new address[](1);
         bytes[] memory data = new bytes[](1);
@@ -515,7 +559,7 @@ contract FarmStrategy is StrategyModule, IAutomation, FarmStrategyEvents {
     function _increase(
         Sickle sickle,
         DepositParams calldata params,
-        address[] calldata sweepTokens,
+        address[] memory sweepTokens,
         bytes4 fee
     ) private {
         address[] memory targets = new address[](1);
@@ -528,7 +572,9 @@ contract FarmStrategy is StrategyModule, IAutomation, FarmStrategyEvents {
         );
 
         // Transfer first to keep further actions non-payable
-        sickle.multicall{ value: msg.value }(targets, data);
+        uint256 value =
+            legValue(strategyAddress, params.tokensIn, params.amountsIn);
+        sickle.multicall{ value: value }(targets, data);
 
         targets = new address[](3);
         data = new bytes[](3);
@@ -546,7 +592,7 @@ contract FarmStrategy is StrategyModule, IAutomation, FarmStrategyEvents {
             )
         );
 
-        targets[2] = address(transferLib);
+        targets[2] = sweepTokens.length == 0 ? address(0) : address(transferLib);
         data[2] =
             abi.encodeCall(ITransferLib.transferTokensToUser, (sweepTokens));
 
@@ -682,5 +728,19 @@ contract FarmStrategy is StrategyModule, IAutomation, FarmStrategyEvents {
             abi.encodeCall(ITransferLib.transferTokensToUser, (sweepTokens));
 
         sickle.multicall(targets, data);
+    }
+
+    function depositFor(
+        Sickle sickle,
+        uint256 id,
+        DepositParams calldata params
+    ) external override onlyApproved(sickle) {
+        (
+            uint256 before_,
+            PositionSettings memory settings,
+            address[] memory sweeps
+        ) = autoDepositRegistry.beforeDeposit(sickle, id, params);
+        _deposit(sickle, params, settings, sweeps);
+        autoDepositRegistry.afterDeposit(id, before_, 0);
     }
 }

@@ -11,6 +11,9 @@ import {
     Sickle
 } from "contracts/modules/StrategyModule.sol";
 import { ConnectorRegistry } from "contracts/ConnectorRegistry.sol";
+import {
+    IErc6909LiquidityConnector
+} from "contracts/interfaces/IErc6909LiquidityConnector.sol";
 import { IFarmConnector } from "contracts/interfaces/IFarmConnector.sol";
 import { INftFarmConnector } from "contracts/interfaces/INftFarmConnector.sol";
 import {
@@ -53,14 +56,11 @@ import {
     MoveToNft,
     MoveToExistingNft,
     MoveToFarm,
-    BatchMove
+    BatchMove,
+    NftMove,
+    FarmMove,
+    ExistingNftMove
 } from "contracts/structs/CrossFarmMoveStructs.sol";
-
-import { MoveSettingsLib } from "contracts/libraries/MoveSettingsLib.sol";
-import {
-    MovePosition,
-    MoveSourceSettings
-} from "contracts/structs/MoveSettingsStructs.sol";
 
 library CrossFarmMoveFees {
     bytes4 constant Harvest = bytes4(keccak256("FarmHarvestFee"));
@@ -84,7 +84,6 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
         INftZapLib nftZapLib;
         INftSettingsLib nftSettingsLib;
         IPositionSettingsLib positionSettingsLib;
-        MoveSettingsLib moveSettingsLib;
     }
 
     ITransferLib public immutable transferLib;
@@ -98,31 +97,10 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
     INftSettingsRegistry public immutable nftSettingsRegistry;
     IPositionSettingsRegistry public immutable positionSettingsRegistry;
 
-    MoveSettingsLib public immutable moveSettingsLib;
     address public immutable strategyAddress;
 
-    error InvalidBatch();
-    error Expired();
-    error DirectCallRequired();
-
-    modifier withMoveSettings() {
-        _enterMoveSettings();
-        _;
-        _leaveMoveSettings();
-    }
-
-    function _enterMoveSettings() private {
-        if (address(moveSettingsLib) != address(0)) {
-            // Historical Aero wrappers retain their original Move generation.
-            // The new lifecycle is entered directly, preventing double writes.
-            if (address(this) != strategyAddress) revert DirectCallRequired();
-            moveSettingsLib.enter();
-        }
-    }
-
-    function _leaveMoveSettings() private {
-        if (address(moveSettingsLib) != address(0)) moveSettingsLib.leave();
-    }
+    /// @notice Move implementations with return data for batched NFT mints.
+    uint256 public constant MOVE_ABI_VERSION = 1;
 
     constructor(
         SickleFactory factory,
@@ -141,19 +119,6 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
         nftSettingsRegistry = nftSettingsRegistry_;
         positionSettingsRegistry = positionSettingsRegistry_;
         strategyAddress = address(this);
-        moveSettingsLib = libraries.moveSettingsLib;
-        if (address(libraries.moveSettingsLib) != address(0)) {
-            require(
-                libraries.moveSettingsLib.factory() == factory
-                    && libraries.moveSettingsLib.connectorRegistry()
-                        == connectorRegistry
-                    && libraries.moveSettingsLib.nftSettingsRegistry()
-                    == nftSettingsRegistry_
-                    && libraries.moveSettingsLib.positionSettingsRegistry()
-                    == positionSettingsRegistry_,
-                "Move settings dependency mismatch"
-            );
-        }
     }
 
     /* External */
@@ -163,7 +128,7 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
         MoveToNft calldata params,
         NftSettings calldata settings,
         address[] calldata sweepTokens
-    ) external payable withMoveSettings returns (uint256 tokenId) {
+    ) public payable returns (uint256 tokenId) {
         if (params.farmSources.length + params.nftSources.length == 0) {
             revert NoSources();
         }
@@ -172,8 +137,6 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
         }
 
         Sickle sickle = getSickle(msg.sender);
-        MoveSourceSettings[] memory sourceSettings =
-            _prepareSettings(sickle, params.farmSources, params.nftSources);
 
         _exitSources(sickle, params.farmSources, params.nftSources);
 
@@ -220,19 +183,6 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
         // Set NFT settings
         _setNftSettings(sickle, params.deposit.nft, tokenId, settings);
 
-        _applySettings(
-            sickle,
-            sourceSettings,
-            MovePosition(
-                address(params.deposit.nft),
-                tokenId,
-                params.deposit.farm,
-                address(settings.pool),
-                settings.poolId
-            ),
-            false
-        );
-
         // Sweep remaining tokens
         _sweep(sickle, sweepTokens);
 
@@ -250,7 +200,7 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
     function moveToExistingNft(
         MoveToExistingNft calldata params,
         address[] calldata sweepTokens
-    ) external payable withMoveSettings {
+    ) public payable {
         if (params.farmSources.length + params.nftSources.length == 0) {
             revert NoSources();
         }
@@ -261,14 +211,15 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
         _validateExistingNftTarget(params);
 
         Sickle sickle = getSickle(msg.sender);
-        MoveSourceSettings[] memory sourceSettings =
-            _prepareSettings(sickle, params.farmSources, params.nftSources);
 
         INftLiquidityConnector liquidityConnector = INftLiquidityConnector(
             connectorRegistry.connectorOf(address(params.target.position.nft))
         );
-        (,, uint128 liquidityBefore) = liquidityConnector.positionLiquidity(
-            address(params.target.position.nft), params.target.position.tokenId
+        uint128 liquidityBefore = _positionLiquidity(
+            liquidityConnector,
+            params.target.position.nft,
+            sickle,
+            params.target.position.tokenId
         );
 
         // Harvest + unstake the target before any source proceeds enter the
@@ -313,8 +264,11 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
             revert NftSupplyChanged();
         }
 
-        (,, uint128 liquidityAfter) = liquidityConnector.positionLiquidity(
-            address(params.target.position.nft), params.target.position.tokenId
+        uint128 liquidityAfter = _positionLiquidity(
+            liquidityConnector,
+            params.target.position.nft,
+            sickle,
+            params.target.position.tokenId
         );
         if (liquidityAfter <= liquidityBefore) {
             revert NftLiquidityDidntIncrease();
@@ -325,18 +279,6 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
             sickle, params.target.position, params.target.increase.extraData
         );
 
-        _applySettings(
-            sickle,
-            sourceSettings,
-            MovePosition(
-                address(params.target.position.nft),
-                params.target.position.tokenId,
-                params.target.position.farm,
-                address(0),
-                bytes32(0)
-            ),
-            true
-        );
         _sweep(sickle, sweepTokens);
 
         emit SickleMovedToNft(
@@ -353,7 +295,7 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
         MoveToFarm calldata params,
         PositionSettings calldata settings,
         address[] calldata sweepTokens
-    ) external payable withMoveSettings {
+    ) public payable {
         if (params.farmSources.length + params.nftSources.length == 0) {
             revert NoSources();
         }
@@ -362,14 +304,6 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
         }
 
         Sickle sickle = getSickle(msg.sender);
-        MoveSourceSettings[] memory sourceSettings =
-            _prepareSettings(sickle, params.farmSources, params.nftSources);
-
-        bool existingTarget;
-        if (address(moveSettingsLib) != address(0)) {
-            existingTarget =
-                moveSettingsLib.hasFarmPosition(sickle, params.deposit.farm);
-        }
 
         _exitSources(sickle, params.farmSources, params.nftSources);
 
@@ -387,15 +321,6 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
         // Set position settings
         _setPositionSettings(sickle, params.deposit.farm, settings);
 
-        _applySettings(
-            sickle,
-            sourceSettings,
-            MovePosition(
-                address(0), 0, params.deposit.farm, address(0), bytes32(0)
-            ),
-            existingTarget
-        );
-
         // Sweep remaining tokens
         _sweep(sickle, sweepTokens);
 
@@ -406,53 +331,49 @@ contract CrossFarmMoveStrategy is StrategyModule, CrossFarmMoveEvents {
         );
     }
 
-    /// @notice Execute independent typed Move legs atomically.
-    /// @dev New NFTs execute before farms, then existing NFTs. Batching
-    /// excludes native value and wallet top-ups. The API owns the
-    /// position-count policy.
-    /// @return New NFT IDs followed by zero for each farm/existing-NFT leg.
+    /// @notice Execute independent legs in new-NFT, farm, existing-NFT order.
+    /// @return tokenIds The minted IDs followed by zeroes for non-mint legs.
     function batchMove(
-        BatchMove calldata,
-        uint256
-    ) external returns (uint256[] memory) {
-        if (address(this) != strategyAddress) revert DirectCallRequired();
-        if (address(moveSettingsLib) == address(0)) revert InvalidBatch();
-        // Forward the same typed selector to the deploy-fixed helper. It binds
-        // itself to this settings generation and preserves wallet msg.sender.
-        // No mutable storage is written in this delegation context.
-        (bool success, bytes memory result) =
-            address(moveSettingsLib.batchLib()).delegatecall(msg.data);
-        assembly {
-            if iszero(success) { revert(add(result, 32), mload(result)) }
-            return(add(result, 32), mload(result))
-        }
-    }
-
-    function _prepareSettings(
-        Sickle sickle,
-        FarmSource[] calldata farms,
-        NftFarmSource[] calldata nfts
-    ) private view returns (MoveSourceSettings[] memory sources) {
-        if (address(moveSettingsLib) == address(0)) {
-            return new MoveSourceSettings[](0);
-        }
-        return moveSettingsLib.prepareSources(sickle, farms, nfts);
-    }
-
-    function _applySettings(
-        Sickle sickle,
-        MoveSourceSettings[] memory sources,
-        MovePosition memory destination,
-        bool existing
-    ) private {
-        if (address(moveSettingsLib) == address(0)) return;
-        address[] memory targets = new address[](1);
-        bytes[] memory data = new bytes[](1);
-        targets[0] = address(moveSettingsLib);
-        data[0] = abi.encodeCall(
-            MoveSettingsLib.applySettings, (sources, destination, existing)
+        BatchMove calldata plan
+    ) external returns (uint256[] memory tokenIds) {
+        tokenIds = new uint256[](
+            plan.nftMoves.length + plan.farmMoves.length
+                + plan.existingNftMoves.length
         );
-        sickle.multicall(targets, data);
+        for (uint256 i; i < plan.nftMoves.length; ++i) {
+            NftMove calldata leg = plan.nftMoves[i];
+            tokenIds[i] = moveToNft(leg.move, leg.settings, leg.sweepTokens);
+        }
+        for (uint256 i; i < plan.farmMoves.length; ++i) {
+            FarmMove calldata leg = plan.farmMoves[i];
+            moveToFarm(leg.move, leg.settings, leg.sweepTokens);
+        }
+        for (uint256 i; i < plan.existingNftMoves.length; ++i) {
+            ExistingNftMove calldata leg = plan.existingNftMoves[i];
+            moveToExistingNft(leg.move, leg.sweepTokens);
+        }
+    }
+
+    function _positionLiquidity(
+        INftLiquidityConnector liquidityConnector,
+        INonfungiblePositionManager nft,
+        Sickle sickle,
+        uint256 tokenId
+    ) private view returns (uint128 liquidity) {
+        // ERC-6909 ranges record liquidity per holder.
+        (bool ok, bytes memory result) = address(liquidityConnector)
+            .staticcall(
+                abi.encodeCall(
+                    IErc6909LiquidityConnector.positionLiquidityOf,
+                    (address(nft), address(sickle), tokenId)
+                )
+            );
+        if (ok && result.length == 96) {
+            (,, liquidity) = abi.decode(result, (int24, int24, uint128));
+        } else {
+            (,, liquidity) =
+                liquidityConnector.positionLiquidity(address(nft), tokenId);
+        }
     }
 
     function _exitSources(

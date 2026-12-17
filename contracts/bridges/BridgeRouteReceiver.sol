@@ -8,6 +8,15 @@ import { ReentrancyGuard } from "solmate/utils/ReentrancyGuard.sol";
 import { GuardianAdmin } from "contracts/base/GuardianAdmin.sol";
 import { SwapRouter } from "contracts/SwapRouter.sol";
 import { IRouterAllowlist } from "contracts/interfaces/IRouterAllowlist.sol";
+import {
+    IBridgeAmountAdapter
+} from "contracts/interfaces/IBridgeAmountAdapter.sol";
+import {
+    IBridgeOriginatorAdapter
+} from "contracts/interfaces/IBridgeOriginatorAdapter.sol";
+import {
+    BridgeOogGuardLib
+} from "contracts/bridges/libraries/BridgeOogGuardLib.sol";
 
 interface IWETHBridgeRouteReceiver {
     function withdraw(
@@ -52,7 +61,7 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
     error HubFundedSelectorNotRegistered(
         address bridgeContract, bytes4 selector
     );
-    error InvalidHubRefundRecipientOffset();
+    error UnsupportedRefundPolicy(uint256 refundPolicy);
     error HubFundedNativeBridgeUnsupported();
     error WouldConsumeReservedRefund();
     error AdapterNotAContract();
@@ -67,7 +76,17 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
     error MissingAuthenticatedOriginator(
         address bridgeContract, bytes4 selector
     );
-    error InvalidOriginatorOffset();
+    /// Thrown when an originator-bound policy targets a selector other than
+    /// `IBridgeOriginatorAdapter.bridgeExactAmountWithOriginator.selector`, or
+    /// when that typed selector is registered/invoked with
+    /// `requiresOriginator == false`.
+    error UnsupportedOriginatorSelector(
+        address bridgeContract, bytes4 selector
+    );
+    /// Thrown when the inner route self-call runs out of gas so upstream
+    /// compose replay ledgers (e.g. LayerZero `EndpointV2.composeQueue`) remain
+    /// retriable instead of silently falling back.
+    error ComposeOutOfGas();
 
     event BridgeRouteExecuted(
         address indexed fallbackRecipient,
@@ -101,35 +120,33 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
         bool registered,
         uint256 amountOffset,
         uint256 refundPolicy,
-        uint256 originatorOffset
+        bool requiresOriginator
     );
 
     /// @notice Per-(bridgeContract, selector) route-continuation policy.
     /// Every call through `_validateAndPatchCalldata` must reference a
     /// `registered == true` entry, even when no hub native value is requested.
-    /// The user-supplied amount offset is ignored; the admin-pinned
-    /// `amountOffset` is used to patch the calldata, which prevents generic
-    /// bridge-allowlist entries (e.g. Wormhole executor selectors) from being
-    /// misused as route continuations.
-    /// `refundPolicy` encoding:
+    /// The user-supplied amount offset is ignored; either the admin-pinned
+    /// top-level static `amountOffset` is used to patch the calldata, or
+    /// (`requiresOriginator == true`) the receiver canonically decodes and
+    /// re-encodes `IBridgeOriginatorAdapter.bridgeExactAmountWithOriginator`.
+    /// `refundPolicy` only accepts:
     ///   - `0`: selector cannot be invoked with hub-funded native value;
     ///     `hubContribution > 0` reverts.
     ///   - `HUB_REFUND_IMPLICIT`: bridge contract refunds unused native
-    ///     to `msg.sender` (this receiver) by convention; no patching.
-    ///   - any other value: interpreted as the calldata offset of the
-    ///     refund recipient field, which is overwritten with
-    ///     `address(this)` before the call.
+    ///     to `msg.sender` (this receiver) by convention; no calldata patching.
+    /// Raw byte-offset refund patching is disallowed so dynamic ABI structs
+    /// cannot shift pointers around a fixed refund-recipient offset.
     struct RouteSelectorPolicy {
         bool registered;
         uint256 amountOffset;
         uint256 refundPolicy;
-        /// @dev When nonzero, the receiver patches the calldata at this
-        /// offset with the authenticated `originator` supplied by the inbound
-        /// route adapter (computed from its bridge protocol's source-chain
-        /// authentication). The selector must be reached with a nonzero
-        /// originator or the call reverts. Set to 0 for selectors whose
-        /// downstream call has no originator binding.
-        uint256 originatorOffset;
+        /// @dev When true, `selector` must be
+        /// `IBridgeOriginatorAdapter.bridgeExactAmountWithOriginator.selector`
+        /// with `amountOffset == 0`. The receiver requires a nonzero
+        /// adapter-authenticated `originator` and canonically re-encodes the
+        /// typed adapter call instead of raw byte-offset patching.
+        bool requiresOriginator;
     }
 
     struct NextHopParams {
@@ -187,6 +204,14 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
     /// bridge contract refunds unused native to `msg.sender` (this
     /// receiver) by convention; no calldata patching is required.
     uint256 public constant HUB_REFUND_IMPLICIT = type(uint256).max;
+
+    /// @dev Outer frame gas reserves kept back from `routeExternal` /
+    /// `routeWithNativeGasDropTokenExternal` so OOG detection and fallback
+    /// refunds (`_transferAvailable`, `_refundExcessEth`, optional fee/gas-drop
+    /// token refunds, and `BridgeRouteFallback`) always have enough gas.
+    uint256 private constant ROUTE_OUTER_GAS_RESERVE = 100_000;
+    uint256 private constant ROUTE_FEE_TOKEN_EXTRA_RESERVE = 50_000;
+    uint256 private constant ROUTE_GAS_DROP_EXTRA_RESERVE = 50_000;
 
     /// @notice ETH that was supposed to be refunded to a fallbackRecipient
     /// but the refund send failed (non-payable recipient). This is held in
@@ -265,25 +290,64 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
     }
 
     /// @notice Admin-set route-continuation policy for a (bridgeContract,
-    /// selector) pair. The
-    /// `amountOffset` is admin-pinned: the user-supplied calldata is
-    /// patched at this offset, not at one chosen in the route params.
-    /// `refundPolicy` follows the encoding documented on
-    /// `RouteSelectorPolicy`.
+    /// selector) pair.
+    /// @dev When `registered == true`:
+    /// - `refundPolicy` must be `0` or `HUB_REFUND_IMPLICIT` (raw byte-offset
+    ///   refund patching is disallowed).
+    /// - If `requiresOriginator == true`, `selector` must be
+    ///   `IBridgeOriginatorAdapter.bridgeExactAmountWithOriginator.selector`
+    ///   and `amountOffset` must be `0` (typed dispatch; no raw `mstore`).
+    /// - If `requiresOriginator == false`, `amountOffset` must be aligned to a
+    ///   32-byte ABI word boundary past the 4-byte selector (`>= 4` and
+    ///   `(amountOffset - 4) % 32 == 0`).
     function setRouteSelectorPolicy(
         address bridgeContract,
         bytes4 selector,
         bool registered,
         uint256 amountOffset,
         uint256 refundPolicy,
-        uint256 originatorOffset
+        bool requiresOriginator
     ) external onlyAdmin {
         if (bridgeContract == address(0)) revert ZeroAddress();
+        if (registered) {
+            if (refundPolicy != 0 && refundPolicy != HUB_REFUND_IMPLICIT) {
+                revert UnsupportedRefundPolicy(refundPolicy);
+            }
+            if (requiresOriginator) {
+                if (
+                    selector
+                        != IBridgeOriginatorAdapter
+                            .bridgeExactAmountWithOriginator
+                            .selector
+                ) {
+                    revert UnsupportedOriginatorSelector(
+                        bridgeContract, selector
+                    );
+                }
+                if (amountOffset != 0) {
+                    revert InvalidBridgeAmountOffset();
+                }
+            } else {
+                if (
+                    selector
+                        == IBridgeOriginatorAdapter
+                            .bridgeExactAmountWithOriginator
+                            .selector
+                ) {
+                    revert UnsupportedOriginatorSelector(
+                        bridgeContract, selector
+                    );
+                }
+                if (amountOffset < 4 || (amountOffset - 4) % 32 != 0) {
+                    revert InvalidBridgeAmountOffset();
+                }
+            }
+        }
         routeSelectorPolicy[bridgeContract][selector] = RouteSelectorPolicy({
             registered: registered,
             amountOffset: amountOffset,
             refundPolicy: refundPolicy,
-            originatorOffset: originatorOffset
+            requiresOriginator: requiresOriginator
         });
         emit RouteSelectorPolicySet(
             bridgeContract,
@@ -291,7 +355,7 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
             registered,
             amountOffset,
             refundPolicy,
-            originatorOffset
+            requiresOriginator
         );
     }
 
@@ -360,11 +424,12 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
         uint256 preCallEthBalance = address(this).balance - msg.value;
         uint256 preCallFeeBalance = _preCallTokenBalance(feeToken, feeAmount);
 
-        try this.routeExternal{ value: msg.value }(
+        (bool ok, bytes memory retData) = _callRouteExternal(
             adapter, token, amount, feeToken, feeAmount, originator, params
-        ) returns (
-            address bridgeToken, uint256 routeAmount, uint256 bridgeAmount
-        ) {
+        );
+        if (ok) {
+            (address bridgeToken, uint256 routeAmount, uint256 bridgeAmount) =
+                abi.decode(retData, (address, uint256, uint256));
             _refundExcessEth(params.fallbackRecipient, preCallEthBalance);
             if (feeToken != address(0)) {
                 _refundExcessFeeToken(
@@ -379,10 +444,10 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
                 bridgeAmount,
                 params.nextHop.bridgeContract
             );
-        } catch {
+        } else {
             // Note: `routeExternal` is an external self-call, so any state
             // changes inside it (WETH unwrap, native-gas-drop sends,
-            // approvals) revert with it. The catch block sees only the
+            // approvals) revert with it. The fallback path sees only the
             // originally-delivered token balance plus `msg.value`.
             uint256 fallbackAmount =
                 _transferAvailable(token, params.fallbackRecipient, amount);
@@ -417,7 +482,6 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
         RouteParams calldata params
     ) external payable nonReentrant {
         _onlyWhitelistedAdapter();
-        address adapter = msg.sender;
         if (params.fallbackRecipient == address(0)) revert ZeroAddress();
         if (token == address(0)) revert NativePrincipalNotSupported();
         if (nativeGasDrop > 0 && params.nativeGasDrop > 0) {
@@ -437,13 +501,14 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
         }
         _requireFeeTokenNotRouteToken(token, feeToken, feeAmount);
 
-        uint256 preCallEthBalance = address(this).balance - msg.value;
-        uint256 preCallFeeBalance = _preCallTokenBalance(feeToken, feeAmount);
-        uint256 preCallGasDropBalance =
-            _preCallTokenBalance(nativeGasDropToken, nativeGasDrop);
+        uint256[3] memory preCall = [
+            address(this).balance - msg.value,
+            _preCallTokenBalance(feeToken, feeAmount),
+            _preCallTokenBalance(nativeGasDropToken, nativeGasDrop)
+        ];
 
-        try this.routeWithNativeGasDropTokenExternal{ value: msg.value }(
-            adapter,
+        (bool ok, bytes memory retData) = _callRouteWithNativeGasDropExternal(
+            msg.sender,
             token,
             amount,
             feeToken,
@@ -452,52 +517,116 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
             nativeGasDrop,
             originator,
             params
-        ) returns (
-            address bridgeToken, uint256 routeAmount, uint256 bridgeAmount
-        ) {
-            _refundExcessEth(params.fallbackRecipient, preCallEthBalance);
+        );
+        if (ok) {
+            _refundExcessEth(params.fallbackRecipient, preCall[0]);
             if (feeToken != address(0)) {
                 _refundExcessFeeToken(
-                    feeToken, params.fallbackRecipient, preCallFeeBalance
+                    feeToken, params.fallbackRecipient, preCall[1]
                 );
             }
             if (nativeGasDropToken != address(0)) {
                 _refundExcessFeeToken(
-                    nativeGasDropToken,
-                    params.fallbackRecipient,
-                    preCallGasDropBalance
+                    nativeGasDropToken, params.fallbackRecipient, preCall[2]
                 );
             }
-            emit BridgeRouteExecuted(
+            _emitRouteExecuted(
                 params.fallbackRecipient,
                 token,
-                bridgeToken,
-                routeAmount,
-                bridgeAmount,
-                params.nextHop.bridgeContract
+                params.nextHop.bridgeContract,
+                retData
             );
-        } catch {
+        } else {
             // See note in `executeRoute`: state inside the external
             // self-call reverts on failure, so no rewrap is possible here.
             uint256 fallbackAmount =
                 _transferAvailable(token, params.fallbackRecipient, amount);
-            _refundExcessEth(params.fallbackRecipient, preCallEthBalance);
+            _refundExcessEth(params.fallbackRecipient, preCall[0]);
             if (feeToken != address(0)) {
                 _refundExcessFeeToken(
-                    feeToken, params.fallbackRecipient, preCallFeeBalance
+                    feeToken, params.fallbackRecipient, preCall[1]
                 );
             }
             if (nativeGasDropToken != address(0)) {
                 _refundExcessFeeToken(
-                    nativeGasDropToken,
-                    params.fallbackRecipient,
-                    preCallGasDropBalance
+                    nativeGasDropToken, params.fallbackRecipient, preCall[2]
                 );
             }
             emit BridgeRouteFallback(
                 params.fallbackRecipient, token, fallbackAmount
             );
         }
+    }
+
+    function _emitRouteExecuted(
+        address fallbackRecipient,
+        address token,
+        address bridgeContract,
+        bytes memory retData
+    ) private {
+        (address bridgeToken, uint256 routeAmount, uint256 bridgeAmount) =
+            abi.decode(retData, (address, uint256, uint256));
+        emit BridgeRouteExecuted(
+            fallbackRecipient,
+            token,
+            bridgeToken,
+            routeAmount,
+            bridgeAmount,
+            bridgeContract
+        );
+    }
+
+    function _callRouteExternal(
+        address adapter,
+        address token,
+        uint256 amount,
+        address feeToken,
+        uint256 feeAmount,
+        bytes32 originator,
+        RouteParams calldata params
+    ) private returns (bool ok, bytes memory retData) {
+        bytes memory callData = abi.encodeCall(
+            this.routeExternal,
+            (adapter, token, amount, feeToken, feeAmount, originator, params)
+        );
+        uint256 outerReserve = ROUTE_OUTER_GAS_RESERVE
+            + (feeToken != address(0) ? ROUTE_FEE_TOKEN_EXTRA_RESERVE : 0);
+        return BridgeOogGuardLib.callSelfWithOogGuard(
+            callData, msg.value, outerReserve
+        );
+    }
+
+    function _callRouteWithNativeGasDropExternal(
+        address adapter,
+        address token,
+        uint256 amount,
+        address feeToken,
+        uint256 feeAmount,
+        address nativeGasDropToken,
+        uint256 nativeGasDrop,
+        bytes32 originator,
+        RouteParams calldata params
+    ) private returns (bool ok, bytes memory retData) {
+        bytes memory callData = abi.encodeCall(
+            this.routeWithNativeGasDropTokenExternal,
+            (
+                adapter,
+                token,
+                amount,
+                feeToken,
+                feeAmount,
+                nativeGasDropToken,
+                nativeGasDrop,
+                originator,
+                params
+            )
+        );
+        uint256 outerReserve = ROUTE_OUTER_GAS_RESERVE
+            + ROUTE_GAS_DROP_EXTRA_RESERVE
+            + (feeToken != address(0) ? ROUTE_FEE_TOKEN_EXTRA_RESERVE : 0);
+        return BridgeOogGuardLib.callSelfWithOogGuard(
+            callData, msg.value, outerReserve
+        );
     }
 
     function routeExternal(
@@ -531,16 +660,15 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
         (bridgeToken, bridgeAmount) =
             _resolveBridgeTokenAmount(token, routeAmount, params);
 
-        _executeBridge(
+        bridgeAmount = _executeBridge(
             adapter,
-            params.nextHop.bridgeContract,
-            params.nextHop.bridgeCalldata,
+            params.nextHop,
             bridgeToken,
             bridgeAmount,
-            params.nextHop.nativeValue,
             feeToken,
             feeAmount,
-            originator
+            originator,
+            params.fallbackRecipient
         );
     }
 
@@ -664,23 +792,35 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
         }
     }
 
+    struct BridgeCallContext {
+        address bridgeContract;
+        bytes4 selector;
+        bytes patchedCalldata;
+        address bridgeToken;
+        uint256 bridgeAmount;
+        uint256 minBridgeAmount;
+        uint256 nativeValue;
+        address feeToken;
+        uint256 feeAmount;
+        address fallbackRecipient;
+    }
+
     function _executeBridge(
         address adapter,
-        address bridgeContract,
-        bytes calldata bridgeCalldata,
+        NextHopParams calldata nextHop,
         address bridgeToken,
         uint256 bridgeAmount,
-        uint256 nativeValue,
         address feeToken,
         uint256 feeAmount,
-        bytes32 originator
-    ) internal {
+        bytes32 originator,
+        address fallbackRecipient
+    ) internal returns (uint256 consumedBridgeAmount) {
         // Every route-continuation call must reference an admin-registered
-        // route selector policy. The policy supplies the calldata amount
-        // offset (the user-supplied offset in the old struct is gone), and
-        // gates whether hub-funded native value is permitted.
+        // route selector policy. Originator-bound calls use typed
+        // `IBridgeOriginatorAdapter` re-encoding; non-originator calls use the
+        // admin-pinned top-level static `amountOffset`.
         uint256 hubContribution =
-            msg.value < nativeValue ? nativeValue - msg.value : 0;
+            msg.value < nextHop.nativeValue ? nextHop.nativeValue - msg.value : 0;
         // Native-principal hops settle the principal as msg.value, and the
         // consumption check in _callBridgeWithApprovals requires the full
         // bridgeAmount + nativeValue to be spent (no native refund). That
@@ -690,22 +830,29 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
         if (bridgeToken == address(0) && hubContribution > 0) {
             revert HubFundedNativeBridgeUnsupported();
         }
-        bytes memory patchedCalldata = _validateAndPatchCalldata(
-            bridgeContract,
-            bridgeCalldata,
-            bridgeAmount,
-            hubContribution,
-            originator
-        );
+        (bytes memory patchedCalldata, bytes4 selector) =
+            _validateAndPatchCalldata(
+                nextHop.bridgeContract,
+                nextHop.bridgeCalldata,
+                bridgeToken,
+                bridgeAmount,
+                hubContribution,
+                originator
+            );
         _checkHubNativeFeeCap(adapter, hubContribution);
-        _callBridgeWithApprovals(
-            bridgeContract,
-            patchedCalldata,
-            bridgeToken,
-            bridgeAmount,
-            nativeValue,
-            feeToken,
-            feeAmount
+        consumedBridgeAmount = _callBridgeWithApprovals(
+            BridgeCallContext({
+                bridgeContract: nextHop.bridgeContract,
+                selector: selector,
+                patchedCalldata: patchedCalldata,
+                bridgeToken: bridgeToken,
+                bridgeAmount: bridgeAmount,
+                minBridgeAmount: nextHop.minBridgeAmount,
+                nativeValue: nextHop.nativeValue,
+                feeToken: feeToken,
+                feeAmount: feeAmount,
+                fallbackRecipient: fallbackRecipient
+            })
         );
     }
 
@@ -748,86 +895,84 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
     function _validateAndPatchCalldata(
         address bridgeContract,
         bytes calldata bridgeCalldata,
+        address bridgeToken,
         uint256 bridgeAmount,
         uint256 hubContribution,
         bytes32 originator
-    ) internal view returns (bytes memory patchedCalldata) {
+    ) internal view returns (bytes memory patchedCalldata, bytes4 selector) {
         allowlist.requireAllowedBridge(bridgeContract);
 
-        patchedCalldata = bridgeCalldata;
-        if (patchedCalldata.length < 4) revert BridgeCalldataTooShort();
+        if (bridgeCalldata.length < 4) revert BridgeCalldataTooShort();
 
-        bytes4 selector = _selector(patchedCalldata);
+        selector = bytes4(bridgeCalldata[:4]);
         allowlist.requireAllowedSelector(bridgeContract, selector);
 
         // Require an admin-registered route policy for *any* invocation here.
-        // The user does not supply the amount offset — the admin pins it per
-        // selector, so dual-use bridge selectors (e.g. Wormhole executor
-        // functions) allowlisted for other workflows cannot be repurposed as
-        // route continuations.
         RouteSelectorPolicy memory policy =
             routeSelectorPolicy[bridgeContract][selector];
         if (!policy.registered) {
             revert RouteSelectorNotRegistered(bridgeContract, selector);
         }
 
+        // Hub-funded calls require implicit msg.sender refunds; raw byte-offset
+        // refund patching is prohibited so dynamic structs cannot bypass it.
+        if (hubContribution > 0) {
+            uint256 refundPolicy = policy.refundPolicy;
+            if (refundPolicy == 0) {
+                revert HubFundedSelectorNotRegistered(bridgeContract, selector);
+            }
+            if (refundPolicy != HUB_REFUND_IMPLICIT) {
+                revert UnsupportedRefundPolicy(refundPolicy);
+            }
+        }
+
+        // Originator-bound continuations never use raw byte-offset patching.
+        // Decode the opaque adapter params and canonically re-encode the typed
+        // `IBridgeOriginatorAdapter` invocation with the authoritative
+        // `bridgeToken`, runtime `bridgeAmount`, and authenticated `originator`.
+        if (policy.requiresOriginator) {
+            if (
+                selector
+                    != IBridgeOriginatorAdapter
+                        .bridgeExactAmountWithOriginator
+                        .selector
+            ) {
+                revert UnsupportedOriginatorSelector(bridgeContract, selector);
+            }
+            if (originator == bytes32(0)) {
+                revert MissingAuthenticatedOriginator(bridgeContract, selector);
+            }
+            (address calldataBridgeToken,,, bytes memory adapterParams) = abi
+                .decode(bridgeCalldata[4:], (address, uint256, bytes32, bytes));
+            if (calldataBridgeToken != bridgeToken) {
+                revert InvalidTokenPath();
+            }
+            patchedCalldata = abi.encodeCall(
+                IBridgeOriginatorAdapter.bridgeExactAmountWithOriginator,
+                (bridgeToken, bridgeAmount, originator, adapterParams)
+            );
+            return (patchedCalldata, selector);
+        }
+
+        if (
+            selector
+                == IBridgeOriginatorAdapter
+                    .bridgeExactAmountWithOriginator
+                    .selector
+        ) {
+            revert UnsupportedOriginatorSelector(bridgeContract, selector);
+        }
+
+        patchedCalldata = bridgeCalldata;
         uint256 amountOffset = policy.amountOffset;
         if (
-            amountOffset < 4 || patchedCalldata.length < 36
+            amountOffset < 4 || (amountOffset - 4) % 32 != 0
+                || patchedCalldata.length < 36
                 || amountOffset > patchedCalldata.length - 32
         ) {
             revert InvalidBridgeAmountOffset();
         }
         _patchUint256(patchedCalldata, amountOffset, bridgeAmount);
-
-        // Hub-funded calls obey the refund-recipient sub-policy.
-        // `refundPolicy == 0` means the selector cannot draw hub native float.
-        if (hubContribution > 0) {
-            uint256 refundPolicy = policy.refundPolicy;
-            if (refundPolicy == 0) {
-                revert HubFundedSelectorNotRegistered(
-                    bridgeContract, selector
-                );
-            }
-            if (refundPolicy != HUB_REFUND_IMPLICIT) {
-                if (
-                    refundPolicy < 4 || patchedCalldata.length < 36
-                        || refundPolicy > patchedCalldata.length - 32
-                ) {
-                    revert InvalidHubRefundRecipientOffset();
-                }
-                _patchUint256(
-                    patchedCalldata,
-                    refundPolicy,
-                    uint256(uint160(address(this)))
-                );
-            }
-        }
-
-        // Selectors that route into an originator-bound downstream call (e.g.
-        // Stargate deposits) declare an `originatorOffset`. The receiver
-        // overwrites the calldata word at that offset with the
-        // adapter-authenticated originator. If the adapter has no source
-        // authentication (originator == 0) the call reverts — the downstream
-        // signature verification would otherwise treat any user-supplied bytes
-        // as authoritative.
-        uint256 originatorOffset = policy.originatorOffset;
-        if (originatorOffset != 0) {
-            if (originator == bytes32(0)) {
-                revert MissingAuthenticatedOriginator(
-                    bridgeContract, selector
-                );
-            }
-            if (
-                originatorOffset < 4 || patchedCalldata.length < 36
-                    || originatorOffset > patchedCalldata.length - 32
-            ) {
-                revert InvalidOriginatorOffset();
-            }
-            _patchUint256(
-                patchedCalldata, originatorOffset, uint256(originator)
-            );
-        }
     }
 
     /// @dev Permit the hub's own ETH balance to top up `nativeValue` past
@@ -848,20 +993,18 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
     }
 
     function _callBridgeWithApprovals(
-        address bridgeContract,
-        bytes memory patchedCalldata,
-        address bridgeToken,
-        uint256 bridgeAmount,
-        uint256 nativeValue,
-        address feeToken,
-        uint256 feeAmount
-    ) internal {
+        BridgeCallContext memory ctx
+    ) internal returns (uint256 consumedBridgeAmount) {
         uint256 balanceBefore = _setApprovals(
-            bridgeContract, bridgeToken, bridgeAmount, feeToken, feeAmount
+            ctx.bridgeContract,
+            ctx.bridgeToken,
+            ctx.bridgeAmount,
+            ctx.feeToken,
+            ctx.feeAmount
         );
-        bool isNativeBridge = bridgeToken == address(0);
+        bool isNativeBridge = ctx.bridgeToken == address(0);
         uint256 callValue =
-            isNativeBridge ? nativeValue + bridgeAmount : nativeValue;
+            isNativeBridge ? ctx.nativeValue + ctx.bridgeAmount : ctx.nativeValue;
 
         // Never let a bridge call dip into ETH that is reserved for failed
         // prior refunds.
@@ -870,12 +1013,42 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
         }
 
         (bool success, bytes memory result) =
-            bridgeContract.call{ value: callValue }(patchedCalldata);
+            ctx.bridgeContract.call{ value: callValue }(ctx.patchedCalldata);
         if (!success) revert BridgeFailed(result);
 
         uint256 balanceAfter = isNativeBridge
             ? address(this).balance
-            : IERC20(bridgeToken).balanceOf(address(this));
+            : IERC20(ctx.bridgeToken).balanceOf(address(this));
+        _resetApprovals(ctx.bridgeContract, ctx.bridgeToken, ctx.feeToken);
+
+        if (balanceAfter >= balanceBefore) {
+            revert BridgeDidNotConsumeTokens();
+        }
+        uint256 consumed = balanceBefore - balanceAfter;
+        bool isExactAmountAdapter = !isNativeBridge
+            && (ctx.selector == IBridgeAmountAdapter.bridgeExactAmount.selector
+                || ctx.selector
+                    == IBridgeOriginatorAdapter
+                        .bridgeExactAmountWithOriginator
+                        .selector);
+        if (isExactAmountAdapter) {
+            // Exact-amount adapters (e.g. StargateAmountAdapter) may de-dust
+            // to shared decimals or cap to path credit and return token surplus
+            // to `msg.sender`. Enforce `minBridgeAmount` and refund surplus
+            // without touching pre-existing dust (`balanceBefore - bridgeAmount`).
+            if (consumed < ctx.minBridgeAmount) {
+                revert InsufficientBridgeAmount();
+            }
+            if (consumed < ctx.bridgeAmount) {
+                _refundTokenSurplus(
+                    ctx.bridgeToken,
+                    ctx.fallbackRecipient,
+                    balanceBefore - ctx.bridgeAmount
+                );
+            }
+            return consumed;
+        }
+
         // For native bridges, the call also forwards `nativeValue` as the
         // relay fee. Require the bridge to consume the full `bridgeAmount
         // + nativeValue` so an unconsumed relay-fee remainder cannot mask
@@ -883,12 +1056,11 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
         // portion of `nativeValue` will revert here and must be invoked
         // with an exact `nativeValue` quote.
         uint256 minConsumed =
-            isNativeBridge ? bridgeAmount + nativeValue : bridgeAmount;
-        if (balanceBefore - balanceAfter < minConsumed) {
+            isNativeBridge ? ctx.bridgeAmount + ctx.nativeValue : ctx.bridgeAmount;
+        if (consumed < minConsumed) {
             revert BridgeDidNotConsumeTokens();
         }
-
-        _resetApprovals(bridgeContract, bridgeToken, feeToken);
+        return ctx.bridgeAmount;
     }
 
     /// @dev `_requireFeeTokenNotBridgeToken` already rejects
@@ -938,14 +1110,6 @@ contract BridgeRouteReceiver is GuardianAdmin, ReentrancyGuard {
     ) internal pure {
         assembly {
             mstore(add(add(data, 32), offset), value)
-        }
-    }
-
-    function _selector(
-        bytes memory data
-    ) internal pure returns (bytes4 selector_) {
-        assembly {
-            selector_ := mload(add(data, 32))
         }
     }
 

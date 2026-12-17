@@ -3,21 +3,25 @@ pragma solidity ^0.8.17;
 import { SwapStep } from "contracts/dex/SwapTypes.sol";
 
 import { BridgeAdapterBase } from "./BridgeAdapterBase.sol";
-import { BridgeSwapReceiver } from "contracts/bridges/BridgeSwapReceiver.sol";
-import { SwapRouter } from "contracts/SwapRouter.sol";
+import {
+    IBridgeSwapExecutor
+} from "contracts/bridges/interfaces/IBridgeSwapExecutor.sol";
 import {
     IAcrossMessageHandler
 } from "contracts/bridges/interfaces/IAcrossMessageHandler.sol";
 
+/// @notice Across fills must complete the swap: a graceful token fallback
+/// lets eth_estimateGas converge on a successful but underfunded delivery.
+/// SpokePool propagates handler reverts, leaving the fill retryable instead.
 contract AcrossSwapAdapter is BridgeAdapterBase, IAcrossMessageHandler {
-    BridgeSwapReceiver public immutable receiver;
+    IBridgeSwapExecutor public immutable receiver;
 
     constructor(
         address receiver_,
         address admin_,
         address guardian_
     ) BridgeAdapterBase(admin_, guardian_) {
-        receiver = BridgeSwapReceiver(payable(receiver_));
+        receiver = IBridgeSwapExecutor(receiver_);
     }
 
     function handleV3AcrossMessage(
@@ -40,7 +44,7 @@ contract AcrossSwapAdapter is BridgeAdapterBase, IAcrossMessageHandler {
         );
         uint256 forwarded =
             _forwardAvailable(tokenSent, address(receiver), amount);
-        receiver.executeSwap(
+        receiver.executeSwapStrict(
             tokenSent,
             forwarded,
             recipient,

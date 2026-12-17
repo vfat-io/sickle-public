@@ -10,6 +10,13 @@ import {
 import { SwapParams } from "contracts/structs/SwapStructs.sol";
 import { NftZapIn } from "contracts/structs/NftZapStructs.sol";
 
+/// @notice A compound group's destination in the legacy settings registry.
+struct CompoundTarget {
+    Farm farm;
+    bytes32 poolId;
+    address pool;
+}
+
 struct ClaimParams {
     Farm claimFarm;
     bytes claimExtraData;

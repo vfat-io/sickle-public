@@ -58,3 +58,29 @@ struct MetricWithdraw {
     MetricOutput[] outputs;
     address[] sweepTokens;
 }
+
+struct MetricMove {
+    MetricRemoveLiquidity removal;
+    MetricAddLiquidity addition;
+    SwapParams[] swaps;
+}
+
+struct MetricAutomatedExit {
+    MetricRemoveLiquidity removal;
+    SwapParams[] swaps;
+    uint256 minimumOutput;
+}
+
+struct MetricBridgeDeposit {
+    MetricAddLiquidity addition;
+    SwapParams[] swaps;
+}
+
+struct MetricBridgeWithdrawal {
+    MetricRemoveLiquidity removal;
+    SwapParams[] swaps;
+    address bridge;
+    bytes bridgeCalldata;
+    address bridgeToken;
+    uint256 bridgeAmount;
+}

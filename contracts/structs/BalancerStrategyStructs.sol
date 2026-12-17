@@ -50,13 +50,6 @@ struct BalancerCompoundParams {
     bytes gaugeExtraData;
 }
 
-/// @notice ABI-encoded into `PositionSettings.extraData` (empty = all off).
-/// @param autoDeposit Lets the approved keeper call `depositFor`, as
-/// `NftSettings.autoDeposit` does.
-struct BalancerPositionOptions {
-    bool autoDeposit;
-}
-
 /// @notice Move a whole position to another `(pool, gauge)`.
 /// @param from Source position; always exited in full.
 /// @param harvest Source rewards (gauged source only).

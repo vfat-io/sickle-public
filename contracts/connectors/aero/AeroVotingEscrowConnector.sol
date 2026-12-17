@@ -48,13 +48,18 @@ import {
 /// messages paid from `msg.value`, and anything unspent or refunded goes
 /// back to the Sickle's balance in `feeAccount`. Every mutator requires the
 /// Sickle to hold each NFT it names, as the escrow and voter also accept
-/// approved operators.
+/// approved operators. Claims and stakes are reached only through
+/// `IVotingEscrowConnector`, which VotingEscrowStrategy encodes after
+/// checking each lock's settings; `IFarmConnector.claim` and `deposit`
+/// refuse, so FarmStrategy and the other farm strategies cannot claim or
+/// fund a lock.
 contract AeroVotingEscrowConnector is IFarmConnector, IVotingEscrowConnector {
     error InvalidConfiguration();
     error InvalidFarm();
-    error InvalidToken();
     error NotSupported();
     error NotHeld(uint256 tokenId);
+    error StakeEnded(uint256 tokenId);
+    error NothingToStake();
     error InsufficientValue(uint256 spent, uint256 provided);
     error LocalChainClaim();
     error NoRemoteRecipient(uint256 chainId);
@@ -104,25 +109,14 @@ contract AeroVotingEscrowConnector is IFarmConnector, IVotingEscrowConnector {
         settingsRegistry = settingsRegistry_;
     }
 
-    /// @notice Add the Sickle's whole AERO balance to the stake of the NFT
-    /// encoded in `extraData` (`uint256 tokenId`), keeping its end and mode.
-    /// @param token AERO, or zero when FarmStrategy.compound passes a zap's
-    /// empty LP token.
+    /// @notice Not supported: a lock is funded through `stake`, which only
+    /// VotingEscrowStrategy encodes.
     function deposit(
-        Farm calldata farm,
-        address token,
-        bytes memory extraData
-    ) external override {
-        _validateFarm(farm);
-        if (token != address(0) && token != aero) revert InvalidToken();
-
-        uint256 tokenId = abi.decode(extraData, (uint256));
-        _requireHeld(tokenId);
-        uint256 amount = IERC20(aero).balanceOf(address(this));
-
-        // The escrow pulls exactly `amount`, so no allowance is left.
-        SafeTransferLib.safeApprove(aero, address(votingEscrow), amount);
-        votingEscrow.increaseStakeAmount(tokenId, SafeCast.toUint128(amount));
+        Farm calldata,
+        address,
+        bytes memory
+    ) external pure override {
+        revert NotSupported();
     }
 
     /// @notice Not supported: NFTs leave the Sickle whole, through
@@ -135,11 +129,40 @@ contract AeroVotingEscrowConnector is IFarmConnector, IVotingEscrowConnector {
         revert NotSupported();
     }
 
+    /// @notice Not supported: rewards are claimed through `claimRewards`,
+    /// which only VotingEscrowStrategy encodes.
+    function claim(
+        Farm calldata,
+        bytes memory
+    ) external pure override {
+        revert NotSupported();
+    }
+
+    /// @notice Add the Sickle's AERO above `retained` to lock `tokenId`'s
+    /// stake with `increaseStakeAmount`, which keeps its end and mode.
+    function stake(
+        Farm calldata farm,
+        uint256 tokenId,
+        uint256 retained
+    ) external override {
+        _validateFarm(farm);
+        _requireHeld(tokenId);
+        if (!_canStake(tokenId)) revert StakeEnded(tokenId);
+
+        uint256 balance = IERC20(aero).balanceOf(address(this));
+        if (balance <= retained) revert NothingToStake();
+        uint256 amount = balance - retained;
+
+        // The escrow pulls exactly `amount`, so no allowance is left.
+        SafeTransferLib.safeApprove(aero, address(votingEscrow), amount);
+        votingEscrow.increaseStakeAmount(tokenId, SafeCast.toUint128(amount));
+    }
+
     /// @notice Claim the Base fee and incentive rewards encoded in `extraData`
     /// (`AeroRewardsClaim[]`) to the Sickle. WETH rewards arrive as ETH: they
     /// first top the Sickle's fee balance up to the owner's reserve target,
-    /// and the rest is wrapped so FarmStrategy fees and sweeps see WETH.
-    function claim(
+    /// and the rest is wrapped so fees and sweeps see WETH.
+    function claimRewards(
         Farm calldata farm,
         bytes calldata extraData
     ) external override {
@@ -228,8 +251,8 @@ contract AeroVotingEscrowConnector is IFarmConnector, IVotingEscrowConnector {
     }
 
     /// @notice Pending fees and incentives of the NFTs `user` holds, summed
-    /// per `rewardTokens` entry. WETH rewards count as WETH, as `claim` wraps
-    /// them; tokens not listed are ignored.
+    /// per `rewardTokens` entry. WETH rewards count as WETH, as `claimRewards`
+    /// wraps them; tokens not listed are ignored.
     /// @dev Rewards stay claimable on a gauge after its NFT re-votes, so every
     /// gauge the FactoryRegistry lists is checked, not only current votes.
     /// A manager is priced only for NFTs that ever had weight on it.
@@ -266,6 +289,111 @@ contract AeroVotingEscrowConnector is IFarmConnector, IVotingEscrowConnector {
     ) external view override returns (bool) {
         _validateFarm(farm);
         return votingEscrow.balanceOf(user) > 0;
+    }
+
+    /// @return AERO, the token a lock's stake is made of.
+    function stakeToken(
+        Farm calldata farm
+    ) external view override returns (address) {
+        _validateFarm(farm);
+        return aero;
+    }
+
+    /// @return Whether `increaseStakeAmount` accepts more AERO for `tokenId`:
+    /// a permanent lock always does, a fixed one until its end.
+    function canStake(
+        Farm calldata farm,
+        uint256 tokenId
+    ) external view override returns (bool) {
+        _validateFarm(farm);
+        return _canStake(tokenId);
+    }
+
+    /// @return tokenIds Each `AeroRewardsClaim` entry's token.
+    function claimedLocks(
+        Farm calldata farm,
+        bytes calldata extraData
+    ) external view override returns (uint256[] memory tokenIds) {
+        _validateFarm(farm);
+        AeroRewardsClaim[] memory claims =
+            abi.decode(extraData, (AeroRewardsClaim[]));
+        tokenIds = new uint256[](claims.length);
+        for (uint256 i; i < claims.length;) {
+            tokenIds[i] = claims[i].tokenId;
+            unchecked {
+                i++;
+            }
+        }
+    }
+
+    /// @return tokenIds Each `AeroVote` entry's token.
+    /// @return messageFees Each entry's chain-delta and gauge message values.
+    function votedLocks(
+        Farm calldata farm,
+        bytes calldata extraData
+    )
+        external
+        view
+        override
+        returns (uint256[] memory tokenIds, uint256[] memory messageFees)
+    {
+        _validateFarm(farm);
+        AeroVote[] memory votes = abi.decode(extraData, (AeroVote[]));
+        tokenIds = new uint256[](votes.length);
+        messageFees = new uint256[](votes.length);
+        for (uint256 i; i < votes.length;) {
+            AeroVote memory v = votes[i];
+            tokenIds[i] = v.tokenId;
+            uint256 fee;
+            for (uint256 j; j < v.chainDeltas.length;) {
+                fee += v.chainDeltas[j].value;
+                unchecked {
+                    j++;
+                }
+            }
+            for (uint256 j; j < v.chainGauges.length;) {
+                fee += v.chainGauges[j].value;
+                unchecked {
+                    j++;
+                }
+            }
+            messageFees[i] = fee;
+            unchecked {
+                i++;
+            }
+        }
+    }
+
+    /// @return tokenIds Each `AeroRemoteClaim` entry's token.
+    /// @return messageFees Each entry's per-chain message values.
+    function remoteClaimedLocks(
+        Farm calldata farm,
+        bytes calldata extraData
+    )
+        external
+        view
+        override
+        returns (uint256[] memory tokenIds, uint256[] memory messageFees)
+    {
+        _validateFarm(farm);
+        AeroRemoteClaim[] memory claims =
+            abi.decode(extraData, (AeroRemoteClaim[]));
+        tokenIds = new uint256[](claims.length);
+        messageFees = new uint256[](claims.length);
+        for (uint256 i; i < claims.length;) {
+            tokenIds[i] = claims[i].tokenId;
+            uint256 fee;
+            for (uint256 j; j < claims[i].chains.length;) {
+                fee += claims[i].chains[j].value;
+                unchecked {
+                    j++;
+                }
+            }
+            messageFees[i] = fee;
+            unchecked {
+                i++;
+            }
+        }
     }
 
     function _addFactoryEarned(
@@ -532,6 +660,13 @@ contract AeroVotingEscrowConnector is IFarmConnector, IVotingEscrowConnector {
         return Sickle(payable(address(this)));
     }
 
+    function _canStake(
+        uint256 tokenId
+    ) internal view returns (bool) {
+        IAeroVotingEscrow.StakedBalance memory s = votingEscrow.staked(tokenId);
+        return s.isPermanent || s.end > block.timestamp;
+    }
+
     function _requireHeld(
         uint256 tokenId
     ) internal view {
@@ -540,10 +675,15 @@ contract AeroVotingEscrowConnector is IFarmConnector, IVotingEscrowConnector {
         }
     }
 
+    /// @dev The escrow is one account position, `Farm(escrow, 0)`: any other
+    /// pool index would read other account options than the lock settings
+    /// were checked against.
     function _validateFarm(
         Farm calldata farm
     ) internal view {
-        if (farm.stakingContract != address(votingEscrow)) {
+        if (
+            farm.stakingContract != address(votingEscrow) || farm.poolIndex != 0
+        ) {
             revert InvalidFarm();
         }
     }

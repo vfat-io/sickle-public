@@ -489,7 +489,10 @@ contract BinSettingsRegistryV2 is Admin {
         uint256[] calldata mintedAmounts,
         BinAddLiquidity calldata addLp
     ) external {
-        if (msg.sender != strategy) revert OnlyStrategy();
+        _requireOwnerStrategy();
+        if (factory.admins(address(key.sickle)) == address(0)) {
+            revert SickleNotDeployed();
+        }
         (uint24 low, uint24 high) = _mintedRange(mintedIds, mintedAmounts);
         bytes32 hash = keccak256(abi.encode(key));
         _materializePrevious(key, hash);
@@ -571,16 +574,7 @@ contract BinSettingsRegistryV2 is Admin {
     function syncAfterOwnerWithdrawal(
         BinKey calldata key
     ) external {
-        // Existing owner strategies retain their ABI/roles. Other exit
-        // orchestrators already have full authority over factory Sickles via
-        // this same live caller policy; only balance-derived cleanup is open
-        // to them. Installing/expanding consent remains owner/strategy-only.
-        if (
-            msg.sender != strategy && msg.sender != bridgeStrategy
-                && !factory.registry().isWhitelistedCaller(msg.sender)
-        ) {
-            revert OnlyStrategy();
-        }
+        _requireOwnerStrategy();
         if (factory.admins(address(key.sickle)) == address(0)) {
             revert SickleNotDeployed();
         }
@@ -629,7 +623,10 @@ contract BinSettingsRegistryV2 is Admin {
     }
 
     function _requireOwnerStrategy() private view {
-        if (msg.sender != strategy && msg.sender != bridgeStrategy) {
+        if (
+            msg.sender != strategy && msg.sender != bridgeStrategy
+                && !factory.registry().isWhitelistedCaller(msg.sender)
+        ) {
             revert OnlyStrategy();
         }
     }

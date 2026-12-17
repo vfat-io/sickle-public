@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.17;
+import { IBalancerDeposit } from "contracts/interfaces/IAutoDeposit.sol";
+
+import {
+    PositionAutoDepositRegistry
+} from "contracts/PositionAutoDepositRegistry.sol";
+
+import { InvalidEntry } from "contracts/structs/AutoDepositStructs.sol";
 
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {
@@ -20,8 +27,7 @@ import {
     BalancerDepositParams,
     BalancerSimpleDepositParams,
     BalancerCompoundParams,
-    BalancerMoveParams,
-    BalancerPositionOptions
+    BalancerMoveParams
 } from "contracts/structs/BalancerStrategyStructs.sol";
 import { ZapIn, ZapOut } from "contracts/structs/ZapStructs.sol";
 import { IFeesLib } from "contracts/interfaces/libraries/IFeesLib.sol";
@@ -63,8 +69,13 @@ library BalancerStrategyFees {
 /// `(pool, gauge)`: without a gauge the BPT stays in the Sickle, and a gauge
 /// is resolved through `ConnectorRegistry` to its `IFarmConnector`. Settings
 /// are keyed by the gauge, or by the pool for an unstaked position.
-contract BalancerStrategy is StrategyModule, BalancerStrategyEvents {
+contract BalancerStrategy is
+    StrategyModule,
+    IBalancerDeposit,
+    BalancerStrategyEvents
+{
     struct Libraries {
+        PositionAutoDepositRegistry autoDepositRegistry;
         ITransferLib transferLib;
         IExactTransferLib exactTransferLib;
         ISwapLib swapLib;
@@ -80,7 +91,7 @@ contract BalancerStrategy is StrategyModule, BalancerStrategyEvents {
     error NothingToWithdraw();
     error InvalidPositionSettings();
     error SamePosition();
-    error AutoDepositNotSet();
+    error UnstakedOutput();
 
     /// @notice `lpAmountIn` sentinel: withdraw the whole position.
     uint256 public constant BPT_ALL = type(uint256).max;
@@ -95,12 +106,21 @@ contract BalancerStrategy is StrategyModule, BalancerStrategyEvents {
 
     address public immutable strategyAddress;
 
+    PositionAutoDepositRegistry public immutable autoDepositRegistry;
+
     constructor(
         SickleFactory factory,
         ConnectorRegistry connectorRegistry,
         Libraries memory libraries,
         IPositionSettingsRegistry positionSettingsRegistry_
     ) StrategyModule(factory, connectorRegistry) {
+        autoDepositRegistry = libraries.autoDepositRegistry;
+        if (
+            address(autoDepositRegistry) != address(0)
+                && (autoDepositRegistry.factory() != factory
+                    || autoDepositRegistry.connectorRegistry()
+                        != connectorRegistry)
+        ) revert InvalidEntry();
         transferLib = libraries.transferLib;
         exactTransferLib = libraries.exactTransferLib;
         swapLib = libraries.swapLib;
@@ -125,8 +145,21 @@ contract BalancerStrategy is StrategyModule, BalancerStrategyEvents {
         address approved,
         bytes32 referralCode
     ) external payable {
+        _deposit(
+            getOrDeploySickle(msg.sender, approved, referralCode),
+            params,
+            positionSettings,
+            sweepTokens
+        );
+    }
+
+    function _deposit(
+        Sickle sickle,
+        BalancerDepositParams calldata params,
+        PositionSettings memory positionSettings,
+        address[] memory sweepTokens
+    ) private {
         _checkSettings(params.position, positionSettings);
-        Sickle sickle = getOrDeploySickle(msg.sender, approved, referralCode);
         _increase(sickle, params, sweepTokens);
         _setPositionSettings(sickle, params.position, positionSettings);
         emit BalancerDeposited(
@@ -359,35 +392,6 @@ contract BalancerStrategy is StrategyModule, BalancerStrategyEvents {
         emit BalancerCompounded(sickle, position.pool, position.gauge);
     }
 
-    /// @notice Keeper deposit for an owner who opted into `autoDeposit`,
-    /// through the owner's recorded router. Empty `tokensIn` uses only tokens
-    /// already in the Sickle.
-    function depositFor(
-        Sickle sickle,
-        BalancerDepositParams calldata params,
-        address[] calldata sweepTokens
-    ) external onlyApprovedFor(sickle) {
-        (, PositionSettings memory settings) =
-            _keeperKey(sickle, params.position);
-        if (!_options(settings.extraData).autoDeposit) {
-            revert AutoDepositNotSet();
-        }
-        if (params.zap.addLiquidityParams.router != settings.router) {
-            revert RouterMismatch();
-        }
-        if (params.tokensIn.length > 0) _pullFromOwner(sickle, params, 0);
-        _zapAndStake(
-            sickle,
-            params.position,
-            params.zap,
-            params.gaugeExtraData,
-            sweepTokens
-        );
-        emit BalancerDeposited(
-            sickle, params.position.pool, params.position.gauge
-        );
-    }
-
     /// @notice Keeper exit of the whole position through the owner's recorded
     /// router, once the exit trigger fires.
     function exitFor(
@@ -440,7 +444,7 @@ contract BalancerStrategy is StrategyModule, BalancerStrategyEvents {
     function _increase(
         Sickle sickle,
         BalancerDepositParams calldata params,
-        address[] calldata sweepTokens
+        address[] memory sweepTokens
     ) private {
         // Transfer first to keep further actions non-payable.
         _pullFromOwner(sickle, params, msg.value);
@@ -458,7 +462,7 @@ contract BalancerStrategy is StrategyModule, BalancerStrategyEvents {
         BalancerPosition calldata position,
         ZapIn calldata zap,
         bytes calldata gaugeExtraData,
-        address[] calldata sweepTokens
+        address[] memory sweepTokens
     ) private {
         if (zap.addLiquidityParams.lpToken != position.pool) {
             revert PoolMismatch();
@@ -729,7 +733,7 @@ contract BalancerStrategy is StrategyModule, BalancerStrategyEvents {
     function _setPositionSettings(
         Sickle sickle,
         BalancerPosition calldata position,
-        PositionSettings calldata settings
+        PositionSettings memory settings
     ) private {
         _singleMulticall(
             sickle,
@@ -788,33 +792,22 @@ contract BalancerStrategy is StrategyModule, BalancerStrategyEvents {
     /// are priced off `settings.pool`.
     function _checkSettings(
         BalancerPosition calldata position,
-        PositionSettings calldata settings
+        PositionSettings memory settings
     ) private pure {
         if (position.pool == address(0)) revert InvalidPool();
         if (settings.automateRewards) _requireGauge(position);
-        bool autoDeposit = _options(settings.extraData).autoDeposit;
         if (
-            (settings.autoExit || settings.automateRewards || autoDeposit)
+            (settings.autoExit || settings.automateRewards)
                 && settings.pool != position.pool
         ) revert InvalidPositionSettings();
         // Every keeper path that adds or removes liquidity is bound to it.
-        bool usesRouter = settings.autoExit || autoDeposit
+        bool usesRouter = settings.autoExit
             || (settings.automateRewards
                 && settings.rewardConfig.rewardBehavior
                     == RewardBehavior.Compound);
         if (usesRouter && settings.router == address(0)) {
             revert InvalidPositionSettings();
         }
-    }
-
-    /// @dev Empty = all off; anything else must be one encoded
-    /// `BalancerPositionOptions`.
-    function _options(
-        bytes memory extraData
-    ) private pure returns (BalancerPositionOptions memory options) {
-        if (extraData.length == 0) return options;
-        if (extraData.length != 32) revert InvalidPositionSettings();
-        options = abi.decode(extraData, (BalancerPositionOptions));
     }
 
     /// @dev A gauged position's key is the gauge alone, so the keeper's
@@ -864,5 +857,25 @@ contract BalancerStrategy is StrategyModule, BalancerStrategyEvents {
         address stakingContract
     ) private pure returns (Farm memory) {
         return Farm({ stakingContract: stakingContract, poolIndex: 0 });
+    }
+
+    function depositFor(
+        Sickle sickle,
+        uint256 id,
+        BalancerDepositParams calldata params
+    ) external override onlyApprovedFor(sickle) {
+        (
+            uint256 before_,
+            PositionSettings memory settings,
+            address[] memory sweeps
+        ) = autoDepositRegistry.beforeDeposit(sickle, id, params);
+        _deposit(sickle, params, settings, sweeps);
+        // The registry subtracts starting loose BPT as well as starting
+        // gauge BPT. Require the final balance to consist entirely of stake.
+        if (
+            params.position.gauge != address(0)
+                && IERC20(params.position.pool).balanceOf(address(sickle)) != 0
+        ) revert UnstakedOutput();
+        autoDepositRegistry.afterDeposit(id, before_, 0);
     }
 }

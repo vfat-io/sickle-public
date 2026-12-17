@@ -50,6 +50,10 @@ interface IMetricOmmFactory {
 interface IMetricOmmPool {
     function getImmutables() external view returns (MetricPoolImmutables memory);
 
+    function getSellAndBuyPrices()
+        external
+        returns (uint128 sellPriceX64, uint128 buyPriceX64);
+
     function removeLiquidity(
         address owner,
         uint80 salt,
@@ -72,6 +76,21 @@ interface IMetricOmmLiquidityAdder {
 }
 
 interface IMetricOmmDataProvider {
+    function slot0(
+        address pool
+    )
+        external
+        view
+        returns (
+            uint8 pauseLevel,
+            int16 currentBin,
+            uint104 positionInBin,
+            int24 lowerDistanceE6,
+            uint24 spreadFeeE6,
+            uint24 notionalFeeE8,
+            uint16 bidAskReferenceAsymmetryX8
+        );
+
     function positionBinShares(
         address pool,
         address owner,

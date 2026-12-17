@@ -9,6 +9,9 @@ import {
     IBridgeAmountAdapter
 } from "contracts/interfaces/IBridgeAmountAdapter.sol";
 import {
+    IBridgeOriginatorAdapter
+} from "contracts/interfaces/IBridgeOriginatorAdapter.sol";
+import {
     IStargateV2,
     StargateSendParam,
     StargateMessagingFee,
@@ -35,12 +38,19 @@ interface IWETHStargateAmount {
 contract StargateAmountAdapter is
     GuardianAdmin,
     ReentrancyGuard,
-    IBridgeAmountAdapter
+    IBridgeAmountAdapter,
+    IBridgeOriginatorAdapter
 {
     error ZeroAddress();
     error PausedError();
     error PoolNotAContract(address pool);
     error NotWhitelistedPool(address pool);
+    error OriginatorCallerNotAContract(address caller);
+    error UnauthorizedOriginatorCaller(address caller);
+    error OriginatorCallersStillActive();
+    error ComposeRequiresOriginatorEntrypoint();
+    error ZeroOriginator();
+    error EmptyComposeMsg();
     error PoolTokenMismatch(address pool, address supplied, address actual);
     error InvalidBridgeToken(address supplied, address required);
     error InvalidDestinationEid();
@@ -64,6 +74,10 @@ contract StargateAmountAdapter is
     event WhitelistedPoolSet(
         address indexed pool, address indexed token, bool whitelisted
     );
+    event WhitelistedOriginatorCallerSet(
+        address indexed caller, bool whitelisted
+    );
+    event HubOriginatorModeSet(bool enabled);
     event TokensRescued(
         address indexed token, address indexed to, uint256 amount
     );
@@ -110,6 +124,22 @@ contract StargateAmountAdapter is
     address[] private _pools;
     mapping(address => uint256) private _poolIndexPlusOne;
 
+    /// @notice Sticky mode indicating this adapter identity is trusted on
+    /// remote chains via `StargateDepositAdapter.trustedHubComposeFrom`.
+    /// Automatically latched to `true` when any originator caller is
+    /// whitelisted and remains `true` even if all callers are revoked or
+    /// emergency-disabled, so revocation cannot reopen permissionless
+    /// `bridgeExactAmount` with arbitrary `composeMsg` while remote chains
+    /// still trust this adapter. Only `admin` may clear it after all
+    /// originator callers have been removed and remote trust has been revoked.
+    bool public hubOriginatorMode;
+
+    /// @notice Contracts (e.g. `BridgeRouteReceiver`) authorized to supply an
+    /// authenticated `originator` via `bridgeExactAmountWithOriginator`.
+    mapping(address => bool) public whitelistedOriginatorCallers;
+    address[] private _originatorCallers;
+    mapping(address => uint256) private _originatorCallerIndexPlusOne;
+
     constructor(
         address admin_,
         address guardian_,
@@ -133,6 +163,43 @@ contract StargateAmountAdapter is
 
     function pools() external view returns (address[] memory) {
         return _pools;
+    }
+
+    function originatorCallers() external view returns (address[] memory) {
+        return _originatorCallers;
+    }
+
+    /// @notice Authorizes or revokes a hub receiver contract permitted to call
+    /// `bridgeExactAmountWithOriginator` with an authenticated originator.
+    function setWhitelistedOriginatorCaller(
+        address caller,
+        bool whitelisted
+    ) external onlyAdmin {
+        _setWhitelistedOriginatorCaller(caller, whitelisted);
+    }
+
+    /// @notice Emergency-disable an originator caller without waiting for the
+    /// admin path. Re-enabling remains admin-only. Keeps `hubOriginatorMode`
+    /// latched so ordinary `bridgeExactAmount` compose stays closed until
+    /// `admin` explicitly clears it after remote hub trust is revoked.
+    function emergencyDisableOriginatorCaller(
+        address caller
+    ) external onlyGuardianOrAdmin {
+        _setWhitelistedOriginatorCaller(caller, false);
+    }
+
+    /// @notice Explicitly enable or disable `hubOriginatorMode`.
+    /// Disabling requires all originator callers to be revoked first; callers
+    /// should also ensure remote `StargateDepositAdapter.trustedHubComposeFrom`
+    /// entries for this adapter are cleared and in-flight messages have settled
+    /// before clearing this flag.
+    function setHubOriginatorMode(bool enabled) external onlyAdmin {
+        if (!enabled && _originatorCallers.length > 0) {
+            revert OriginatorCallersStillActive();
+        }
+        if (hubOriginatorMode == enabled) return;
+        hubOriginatorMode = enabled;
+        emit HubOriginatorModeSet(enabled);
     }
 
     /// @notice Adds or removes a Stargate Pool/OFT source contract. `token`
@@ -172,6 +239,37 @@ contract StargateAmountAdapter is
     {
         ExactAmountParams memory decoded =
             abi.decode(params, (ExactAmountParams));
+        if (hubOriginatorMode && decoded.sendParam.composeMsg.length > 0) {
+            revert ComposeRequiresOriginatorEntrypoint();
+        }
+        PreparedSend memory prepared =
+            _prepareSend(bridgeToken, amount, decoded);
+        return (
+            prepared.oftReceipt.amountSentLD,
+            prepared.oftReceipt.amountReceivedLD,
+            prepared.messagingFee.nativeFee
+        );
+    }
+
+    /// @notice Returns the live normalized send and native fee for a
+    /// hub-routed originator-bound continuation after canonically wrapping
+    /// `sendParam.composeMsg` with `(originator, composeMsg)`.
+    function quoteExactAmountWithOriginator(
+        address bridgeToken,
+        uint256 amount,
+        bytes32 originator,
+        bytes calldata params
+    )
+        external
+        view
+        returns (
+            uint256 amountSentLD,
+            uint256 amountReceivedLD,
+            uint256 nativeFee
+        )
+    {
+        ExactAmountParams memory decoded =
+            _decodeOriginatorParams(originator, params);
         PreparedSend memory prepared =
             _prepareSend(bridgeToken, amount, decoded);
         return (
@@ -191,7 +289,59 @@ contract StargateAmountAdapter is
         uint256 nativeBalanceBefore = address(this).balance - msg.value;
         ExactAmountParams memory decoded =
             abi.decode(params, (ExactAmountParams));
+        if (hubOriginatorMode && decoded.sendParam.composeMsg.length > 0) {
+            revert ComposeRequiresOriginatorEntrypoint();
+        }
 
+        return _bridgeExactAmount(
+            bridgeToken, amount, decoded, nativeBalanceBefore
+        );
+    }
+
+    /// @notice Bridge an exact runtime amount with an authenticated hub
+    /// originator prepended canonically to `sendParam.composeMsg`.
+    /// @dev Only whitelisted hub receivers may assert an originator, ensuring
+    /// destination `StargateDepositAdapter.trustedHubComposeFrom` cannot be
+    /// forged by untrusted hub-chain callers.
+    function bridgeExactAmountWithOriginator(
+        address bridgeToken,
+        uint256 amount,
+        bytes32 originator,
+        bytes calldata params
+    ) external payable override nonReentrant returns (bytes memory result) {
+        if (paused) revert PausedError();
+        if (!whitelistedOriginatorCallers[msg.sender]) {
+            revert UnauthorizedOriginatorCaller(msg.sender);
+        }
+
+        uint256 nativeBalanceBefore = address(this).balance - msg.value;
+        ExactAmountParams memory decoded =
+            _decodeOriginatorParams(originator, params);
+
+        return _bridgeExactAmount(
+            bridgeToken, amount, decoded, nativeBalanceBefore
+        );
+    }
+
+    function _decodeOriginatorParams(
+        bytes32 originator,
+        bytes calldata params
+    ) internal pure returns (ExactAmountParams memory decoded) {
+        if (originator == bytes32(0)) revert ZeroOriginator();
+        decoded = abi.decode(params, (ExactAmountParams));
+        if (decoded.sendParam.composeMsg.length == 0) {
+            revert EmptyComposeMsg();
+        }
+        decoded.sendParam.composeMsg =
+            abi.encode(originator, decoded.sendParam.composeMsg);
+    }
+
+    function _bridgeExactAmount(
+        address bridgeToken,
+        uint256 amount,
+        ExactAmountParams memory decoded,
+        uint256 nativeBalanceBefore
+    ) internal returns (bytes memory result) {
         _requireBridgeToken(decoded.pool, bridgeToken);
         uint256 received = _pullAvailable(bridgeToken, amount);
         if (received == 0) revert ZeroAmountReceived();
@@ -422,6 +572,40 @@ contract StargateAmountAdapter is
         _pools.pop();
         delete _poolIndexPlusOne[pool];
         emit WhitelistedPoolSet(pool, poolTokens[pool], false);
+    }
+
+    function _setWhitelistedOriginatorCaller(
+        address caller,
+        bool whitelisted
+    ) internal {
+        if (whitelisted && caller.code.length == 0) {
+            revert OriginatorCallerNotAContract(caller);
+        }
+
+        bool currentlyAllowed = whitelistedOriginatorCallers[caller];
+        if (currentlyAllowed == whitelisted) return;
+
+        whitelistedOriginatorCallers[caller] = whitelisted;
+        if (whitelisted) {
+            if (!hubOriginatorMode) {
+                hubOriginatorMode = true;
+                emit HubOriginatorModeSet(true);
+            }
+            _originatorCallerIndexPlusOne[caller] =
+                _originatorCallers.length + 1;
+            _originatorCallers.push(caller);
+        } else {
+            uint256 index = _originatorCallerIndexPlusOne[caller] - 1;
+            uint256 lastIndex = _originatorCallers.length - 1;
+            if (index != lastIndex) {
+                address last = _originatorCallers[lastIndex];
+                _originatorCallers[index] = last;
+                _originatorCallerIndexPlusOne[last] = index + 1;
+            }
+            _originatorCallers.pop();
+            delete _originatorCallerIndexPlusOne[caller];
+        }
+        emit WhitelistedOriginatorCallerSet(caller, whitelisted);
     }
 
     receive() external payable { }

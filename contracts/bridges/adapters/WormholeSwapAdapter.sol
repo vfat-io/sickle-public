@@ -4,7 +4,9 @@ import { SwapStep } from "contracts/dex/SwapTypes.sol";
 
 import { SafeTransferLib } from "solmate/utils/SafeTransferLib.sol";
 import { WormholeAdapterBase } from "./WormholeAdapterBase.sol";
-import { BridgeSwapReceiver } from "contracts/bridges/BridgeSwapReceiver.sol";
+import {
+    ILegacyBridgeSwapReceiver
+} from "contracts/bridges/interfaces/IBridgeSwapExecutor.sol";
 import { SwapRouter } from "contracts/SwapRouter.sol";
 
 /// @title WormholeSwapAdapter
@@ -12,7 +14,7 @@ import { SwapRouter } from "contracts/SwapRouter.sol";
 /// executes a swap via BridgeSwapReceiver.
 /// @dev See WormholeDepositAdapter for the Executor Relay security model.
 contract WormholeSwapAdapter is WormholeAdapterBase {
-    BridgeSwapReceiver public immutable receiver;
+    ILegacyBridgeSwapReceiver public immutable receiver;
 
     constructor(
         address receiver_,
@@ -20,7 +22,7 @@ contract WormholeSwapAdapter is WormholeAdapterBase {
         address admin_,
         address guardian_
     ) WormholeAdapterBase(tokenBridge_, admin_, guardian_) {
-        receiver = BridgeSwapReceiver(payable(receiver_));
+        receiver = ILegacyBridgeSwapReceiver(receiver_);
     }
 
     /// @notice Redeem a Wormhole transfer-with-payload VAA and execute a
