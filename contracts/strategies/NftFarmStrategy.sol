@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.17;
+import { INftDeposit } from "contracts/interfaces/IAutoDeposit.sol";
+
+import { NftAutoDepositRegistry } from "contracts/NftAutoDepositRegistry.sol";
+
+import { InvalidEntry } from "contracts/structs/AutoDepositStructs.sol";
 
 import {
     INonfungiblePositionManager
@@ -13,6 +18,7 @@ import {
     SickleFactory,
     Sickle
 } from "contracts/modules/StrategyModule.sol";
+import { legValue } from "contracts/structs/StrategyBatchStructs.sol";
 import { ConnectorRegistry } from "contracts/ConnectorRegistry.sol";
 import { INftFarmConnector } from "contracts/interfaces/INftFarmConnector.sol";
 import {
@@ -35,12 +41,8 @@ import {
 import {
     NftFarmStrategyEvents
 } from "contracts/events/NftFarmStrategyEvents.sol";
-import { INftAutomation } from "contracts/interfaces/INftAutomation.sol";
 import { NftZapIn } from "contracts/structs/NftZapStructs.sol";
-import {
-    NftAddLiquidity,
-    NftRemoveLiquidity
-} from "contracts/structs/NftLiquidityStructs.sol";
+import { NftRemoveLiquidity } from "contracts/structs/NftLiquidityStructs.sol";
 import { Farm } from "contracts/structs/FarmStrategyStructs.sol";
 import {
     NftPosition,
@@ -69,11 +71,7 @@ library NftFarmStrategyFees {
     bytes4 constant RebalanceHigh = bytes4(keccak256("RebalanceHighFee"));
 }
 
-contract NftFarmStrategy is
-    StrategyModule,
-    NftFarmStrategyEvents,
-    INftAutomation
-{
+contract NftFarmStrategy is StrategyModule, INftDeposit, NftFarmStrategyEvents {
     uint256 constant REBALANCE_LOW_FEE_BPS = 500; // 0.05%
     uint256 constant REBALANCE_MID_FEE_BPS = 3000; // 0.3%
 
@@ -88,6 +86,7 @@ contract NftFarmStrategy is
     error WithdrawPositionMismatch();
 
     struct Libraries {
+        NftAutoDepositRegistry autoDepositRegistry;
         INftTransferLib nftTransferLib;
         ITransferLib transferLib;
         ISwapLib swapLib;
@@ -106,6 +105,9 @@ contract NftFarmStrategy is
     IShiftMath private immutable shiftMath;
 
     INftSettingsRegistry public immutable nftSettingsRegistry;
+    address public immutable strategyAddress;
+
+    NftAutoDepositRegistry public immutable autoDepositRegistry;
 
     constructor(
         SickleFactory factory,
@@ -113,6 +115,13 @@ contract NftFarmStrategy is
         INftSettingsRegistry nftSettingsRegistry_,
         Libraries memory libraries
     ) StrategyModule(factory, connectorRegistry) {
+        autoDepositRegistry = libraries.autoDepositRegistry;
+        if (
+            address(autoDepositRegistry) != address(0)
+                && (autoDepositRegistry.factory() != factory
+                    || autoDepositRegistry.connectorRegistry()
+                        != connectorRegistry)
+        ) revert InvalidEntry();
         nftTransferLib = libraries.nftTransferLib;
         nftZapLib = libraries.nftZapLib;
         swapLib = libraries.swapLib;
@@ -121,6 +130,7 @@ contract NftFarmStrategy is
         nftSettingsLib = libraries.nftSettingsLib;
         shiftMath = libraries.shiftMath;
         nftSettingsRegistry = nftSettingsRegistry_;
+        strategyAddress = address(this);
     }
 
     /**
@@ -140,6 +150,20 @@ contract NftFarmStrategy is
         address approved,
         bytes32 referralCode
     ) external payable {
+        _deposit(
+            getOrDeploySickle(msg.sender, approved, referralCode),
+            params,
+            settings,
+            sweepTokens
+        );
+    }
+
+    function _deposit(
+        Sickle sickle,
+        NftDeposit calldata params,
+        NftSettings memory settings,
+        address[] memory sweepTokens
+    ) private returns (uint256) {
         if (params.increase.zap.addLiquidityParams.tokenId != 0) {
             revert PleaseUseIncrease();
         }
@@ -148,8 +172,6 @@ contract NftFarmStrategy is
         );
         uint256 initialSupply =
             liquidityConnector.totalSupply(address(params.nft));
-
-        Sickle sickle = getOrDeploySickle(msg.sender, approved, referralCode);
 
         _transferInTokens(sickle, params.increase);
 
@@ -175,6 +197,7 @@ contract NftFarmStrategy is
         ) {
             revert NftSupplyDidntIncrease();
         }
+        return tokenId;
     }
 
     /**
@@ -555,57 +578,6 @@ contract NftFarmStrategy is
     /* Automation */
 
     /**
-     * @notice Adds vault-approved dust to an existing NFT position.
-     * Can only be called by the approved address on the Sickle.
-     * @param position The position details of the NFT to be increased.
-     * @param increaseParams The parameters for the increase.
-     * @param sweepTokens The tokens to be swept.
-     */
-    function depositFor(
-        Sickle sickle,
-        NftPosition calldata position,
-        NftIncrease calldata increaseParams,
-        address[] calldata sweepTokens
-    )
-        external
-        override
-        onlyApprovedFor(sickle)
-        nftSupplyUnchanged(position.nft)
-    {
-        nftSettingsRegistry.validateDepositFor(
-            NftKey({
-                sickle: sickle,
-                nftManager: position.nft,
-                tokenId: position.tokenId
-            })
-        );
-        NftAddLiquidity calldata addLp = increaseParams.zap.addLiquidityParams;
-        uint256 tokenId = addLp.tokenId;
-        if (tokenId == 0) {
-            revert PleaseUseDeposit();
-        }
-        // Both halves of the target must be bound: matching only the tokenId
-        // lets a validated (manager A, id X) fund (manager B, id X).
-        if (tokenId != position.tokenId || addLp.nft != position.nft) {
-            revert InvalidTokenId();
-        }
-
-        _transferInTokens(sickle, increaseParams);
-
-        _zapIn(sickle, increaseParams.zap);
-
-        _sweep(sickle, sweepTokens);
-
-        emit SickleIncreasedNft(
-            sickle,
-            position.nft,
-            position.tokenId,
-            position.farm.stakingContract,
-            position.farm.poolIndex
-        );
-    }
-
-    /**
      * @notice Harvests rewards from the NFT farm.
      * Can only be called by the approved address on the Sickle.
      * @param position The position details of the NFT to be harvested.
@@ -615,7 +587,7 @@ contract NftFarmStrategy is
         Sickle sickle,
         NftPosition calldata position,
         NftHarvest calldata params
-    ) external override onlyApprovedFor(sickle) {
+    ) external onlyApprovedFor(sickle) {
         nftSettingsRegistry.validateHarvestFor(
             NftKey({
                 sickle: sickle,
@@ -640,7 +612,7 @@ contract NftFarmStrategy is
         NftCompound calldata params,
         bool inPlace,
         address[] calldata sweepTokens
-    ) external override onlyApprovedFor(sickle) {
+    ) external onlyApprovedFor(sickle) {
         nftSettingsRegistry.validateCompoundFor(
             NftKey({
                 sickle: sickle,
@@ -675,7 +647,7 @@ contract NftFarmStrategy is
         NftHarvest calldata harvestParams,
         NftWithdraw calldata withdrawParams,
         address[] calldata sweepTokens
-    ) external override onlyApprovedFor(sickle) {
+    ) external onlyApprovedFor(sickle) {
         nftSettingsRegistry.validateExitFor(
             NftKey({
                 sickle: sickle,
@@ -688,7 +660,7 @@ contract NftFarmStrategy is
         // whatever they name. Bind them, or consent to exit position A also
         // permits removing liquidity from any other NFT the Sickle holds.
         NftRemoveLiquidity calldata removeLp =
-            withdrawParams.zap.removeLiquidityParams;
+        withdrawParams.zap.removeLiquidityParams;
         if (
             address(removeLp.nft) != address(position.nft)
                 || removeLp.tokenId != position.tokenId
@@ -715,7 +687,7 @@ contract NftFarmStrategy is
         Sickle sickle,
         NftRebalance calldata params,
         address[] calldata sweepTokens
-    ) external override onlyApprovedFor(sickle) {
+    ) external onlyApprovedFor(sickle) {
         _rebalanceFor(sickle, params, sweepTokens, RebalancePriceBounds(0, 0));
     }
 
@@ -737,7 +709,7 @@ contract NftFarmStrategy is
         NftRebalance calldata params,
         address[] calldata sweepTokens,
         RebalancePriceBounds calldata bounds
-    ) external override onlyApprovedFor(sickle) {
+    ) external onlyApprovedFor(sickle) {
         _rebalanceFor(sickle, params, sweepTokens, bounds);
     }
 
@@ -946,8 +918,8 @@ contract NftFarmStrategy is
         _resetNftSettings(sickle, params.position.nft, params.position.tokenId);
 
         newTokenId = INftLiquidityConnector(
-            connectorRegistry.connectorOf(address(params.position.nft))
-        ).getTokenId(address(params.position.nft), address(sickle));
+                connectorRegistry.connectorOf(address(params.position.nft))
+            ).getTokenId(address(params.position.nft), address(sickle));
 
         _depositNft(
             sickle,
@@ -986,10 +958,12 @@ contract NftFarmStrategy is
         targets[0] = address(transferLib);
         data[0] = abi.encodeCall(
             ITransferLib.transferTokensFromUser,
-            (params.tokensIn, params.amountsIn, address(this), fee)
+            (params.tokensIn, params.amountsIn, strategyAddress, fee)
         );
 
-        sickle.multicall{ value: msg.value }(targets, data);
+        uint256 value =
+            legValue(strategyAddress, params.tokensIn, params.amountsIn);
+        sickle.multicall{ value: value }(targets, data);
     }
 
     // Wraps the single-target sickle.multicall pattern. The strategy issues
@@ -1030,9 +1004,7 @@ contract NftFarmStrategy is
         _singleMulticall(
             sickle,
             address(nftTransferLib),
-            abi.encodeCall(
-                INftTransferLib.transferErc721ToUser, (nft, tokenId)
-            )
+            abi.encodeCall(INftTransferLib.transferErc721ToUser, (nft, tokenId))
         );
     }
 
@@ -1066,9 +1038,7 @@ contract NftFarmStrategy is
         _singleMulticall(
             sickle,
             connectorRegistry.connectorOf(position.farm.stakingContract),
-            abi.encodeCall(
-                INftFarmConnector.withdrawNft, (position, extraData)
-            )
+            abi.encodeCall(INftFarmConnector.withdrawNft, (position, extraData))
         );
 
         emit SickleWithdrewNft(
@@ -1109,9 +1079,7 @@ contract NftFarmStrategy is
         data[1] = abi.encodeCall(ISwapLib.swapMultiple, (params.swaps));
 
         targets[2] = address(feesLib);
-        data[2] = abi.encodeCall(
-            IFeesLib.chargeFees, (address(this), fee, params.outputTokens)
-        );
+        data[2] = _chargeFees(fee, params.outputTokens);
         sickle.multicall(targets, data);
     }
 
@@ -1141,18 +1109,25 @@ contract NftFarmStrategy is
         );
 
         targets[1] = address(feesLib);
-        data[1] = abi.encodeCall(
-            IFeesLib.chargeFees, (address(this), fee, params.rewardTokens)
-        );
+        data[1] = _chargeFees(fee, params.rewardTokens);
 
         sickle.multicall(targets, data);
     }
 
-    function _zapIn(Sickle sickle, NftZapIn calldata zap) private {
+    function _chargeFees(
+        bytes4 fee,
+        address[] calldata tokens
+    ) private view returns (bytes memory) {
+        return
+            abi.encodeCall(IFeesLib.chargeFees, (strategyAddress, fee, tokens));
+    }
+
+    function _zapIn(
+        Sickle sickle,
+        NftZapIn calldata zap
+    ) private {
         _singleMulticall(
-            sickle,
-            address(nftZapLib),
-            abi.encodeCall(INftZapLib.zapIn, (zap))
+            sickle, address(nftZapLib), abi.encodeCall(INftZapLib.zapIn, (zap))
         );
     }
 
@@ -1168,10 +1143,7 @@ contract NftFarmStrategy is
         data[0] = abi.encodeCall(INftZapLib.zapOut, (params.zap));
 
         targets[1] = address(feesLib);
-        data[1] = abi.encodeCall(
-            IFeesLib.chargeFees,
-            (address(this), withdrawalFee, params.tokensOut)
-        );
+        data[1] = _chargeFees(withdrawalFee, params.tokensOut);
 
         sickle.multicall(targets, data);
     }
@@ -1180,7 +1152,7 @@ contract NftFarmStrategy is
         Sickle sickle,
         INonfungiblePositionManager nft,
         uint256 tokenId,
-        NftSettings calldata settings
+        NftSettings memory settings
     ) private {
         _singleMulticall(
             sickle,
@@ -1213,7 +1185,11 @@ contract NftFarmStrategy is
         );
     }
 
-    function _sweep(Sickle sickle, address[] calldata sweepTokens) private {
+    function _sweep(
+        Sickle sickle,
+        address[] memory sweepTokens
+    ) private {
+        if (sweepTokens.length == 0) return;
         _singleMulticall(
             sickle,
             address(transferLib),
@@ -1236,5 +1212,25 @@ contract NftFarmStrategy is
         } else {
             return NftFarmStrategyFees.RebalanceHigh;
         }
+    }
+
+    function depositFor(
+        Sickle sickle,
+        uint256 id,
+        NftDeposit calldata params
+    ) external override onlyApprovedFor(sickle) {
+        (
+            uint256 before_,
+            NftSettings memory settings,
+            address[] memory sweeps
+        ) = autoDepositRegistry.beforeDeposit(
+            sickle, id, params, _usesERC6909()
+        );
+        uint256 result = _deposit(sickle, params, settings, sweeps);
+        autoDepositRegistry.afterDeposit(id, before_, result, _usesERC6909());
+    }
+
+    function _usesERC6909() internal pure virtual returns (bool) {
+        return false;
     }
 }

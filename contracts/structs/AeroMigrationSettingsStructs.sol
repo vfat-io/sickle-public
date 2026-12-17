@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.17;
 
-import { CompoundTarget } from "contracts/structs/MoveSettingsStructs.sol";
+import { CompoundTarget } from "contracts/structs/MultiFarmStrategyStructs.sol";
 import { Farm } from "contracts/structs/FarmStrategyStructs.sol";
 import { NftKey } from "contracts/structs/NftSettingsStructs.sol";
 import {

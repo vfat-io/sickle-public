@@ -434,6 +434,9 @@ contract FablesConnector is
         });
     }
 
+    /// @dev Delegatecalls infer the holder from the Sickle context. Direct
+    /// calls return the range ticks and zero liquidity. Use positionLiquidityOf
+    /// to read a specific holder's balance.
     function positionLiquidity(
         address nftManager,
         uint256 tokenId
@@ -443,7 +446,12 @@ contract FablesConnector is
         override
         returns (int24 tickLower, int24 tickUpper, uint128 liquidity)
     {
-        return positionLiquidityOf(nftManager, address(this), tokenId);
+        if (address(this) != _self) {
+            return positionLiquidityOf(nftManager, address(this), tokenId);
+        }
+        (, tickLower, tickUpper) =
+            _requireRange(IFablesLedger(nftManager), tokenId);
+        return (tickLower, tickUpper, 0);
     }
 
     /// @dev Owner-aware liquidity. Range shares are fungible; `totalShares` is

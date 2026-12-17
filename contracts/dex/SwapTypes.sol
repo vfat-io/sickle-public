@@ -41,7 +41,8 @@ enum DexType {
     CurveStableNgPool,
     MorphoVaultV2Deposit,
     MorphoVaultV2Redeem,
-    AeroTokenMigration
+    AeroTokenMigration,
+    MetricSwap
 }
 
 /// @notice One hop of a multi-step swap. Stable, ABI-stable struct used

@@ -8,6 +8,9 @@ import {
 import {
     ILayerZeroComposer
 } from "contracts/bridges/interfaces/ILayerZeroComposer.sol";
+import {
+    BridgeOogGuardLib
+} from "contracts/bridges/libraries/BridgeOogGuardLib.sol";
 
 interface IWETHStargate {
     function deposit() external payable;
@@ -18,6 +21,9 @@ interface IWETHStargate {
 abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
     error NotWhitelistedPool(address pool);
     error NotWhitelistedSourceEid(uint32 srcEid);
+    error UnauthorizedExecutor(address executor);
+    error ComposeOutOfGas();
+    error ZeroAddress();
     error InsufficientNativeBalance(uint256 expectedAmount, uint256 actualBalance);
     error InsufficientTokenBalance(
         address token, uint256 expectedAmount, uint256 actualBalance
@@ -32,6 +38,7 @@ abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
 
     event WhitelistedPoolSet(address pool, address token, bool whitelisted);
     event WhitelistedSourceEidSet(uint32 srcEid, bool whitelisted);
+    event WhitelistedExecutorSet(address executor, bool whitelisted);
 
     /// @notice Emitted when a compose `_guid` is marked consumed —
     /// either by a successful authorize-and-consume or by an admin
@@ -64,10 +71,20 @@ abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
     /// @notice LayerZero source endpoint IDs allowed to reach this adapter.
     mapping(uint32 => bool) public whitelistedSourceEids;
 
+    /// @notice LayerZero V2 executors authorized to drive `lzCompose` on this
+    /// adapter (in addition to `admin` and payload-authenticated beneficiaries).
+    mapping(address => bool) public whitelistedExecutors;
+
     address[] private _pools;
     mapping(address => uint256) private _poolIndexPlusOne;
     uint32[] private _sourceEids;
     mapping(uint32 => uint256) private _sourceEidIndexPlusOne;
+    address[] private _executors;
+    mapping(address => uint256) private _executorIndexPlusOne;
+
+    /// @dev Outer frame gas reserve kept back from `lzComposeExternal` so
+    /// OOG detection and `ComposeProcessingFailed` emission always succeed.
+    uint256 internal constant OUTER_GAS_RESERVE = 35_000;
 
     /// @notice Tracks LayerZero compose `_guid`s already authenticated by
     /// this adapter (whether the downstream call succeeded or reverted).
@@ -89,36 +106,74 @@ abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
         weth = weth_;
     }
 
-    /// @notice LayerZero V2 compose callback. Authorizes the guid (consuming
-    /// it irreversibly via `_authorizeCompose`) then dispatches the downstream
-    /// processing via an external self-call wrapped in try/catch. If the inner
-    /// work reverts, the guid stays consumed — LayerZero retries cannot replay
-    /// against later same-token balances — and the inbound tokens stay parked
-    /// for admin rescue.
+    /// @notice LayerZero V2 compose callback. Authorizes the endpoint, pool,
+    /// source EID, `_executor` (whitelisted executor, admin, or beneficiary
+    /// self-execution), and subclass pre-consume checks before marking `_guid`
+    /// consumed. Dispatches downstream processing through an explicit-gas
+    /// self-call that reverts `ComposeOutOfGas` if the inner call exhausts its
+    /// gas budget (leaving `EndpointV2.composeQueue` retriable), while genuine
+    /// non-OOG reverts keep `_guid` consumed and emit `ComposeProcessingFailed`.
     function lzCompose(
         address _from,
         bytes32 _guid,
         bytes calldata _message,
-        address,
+        address _executor,
         bytes calldata
     ) external payable override {
-        (
-            address token,
-            uint256 amountLD,
-            bytes calldata userPayload,
-            uint32 srcEid,
-            bytes32 composeFrom
-        ) = _authorizeCompose(_from, _guid, _message);
-
-        try this.lzComposeExternal{ value: msg.value }(
-            token, amountLD, userPayload, srcEid, composeFrom
-        ) {
-            // success
-        } catch (bytes memory reason) {
+        bytes memory callData;
+        uint32 srcEid;
+        bytes32 composeFrom;
+        {
+            address token;
+            uint256 amountLD;
+            bytes calldata userPayload;
+            (token, amountLD, userPayload, srcEid, composeFrom) =
+                _authorizeCompose(_from, _guid, _message, _executor);
+            callData = abi.encodeCall(
+                this.lzComposeExternal,
+                (token, amountLD, userPayload, srcEid, composeFrom)
+            );
+        }
+        (bool ok, bytes memory reason) = BridgeOogGuardLib.callSelfWithOogGuard(
+            callData, msg.value, OUTER_GAS_RESERVE
+        );
+        if (!ok) {
             emit ComposeProcessingFailed(
                 _guid, _from, srcEid, composeFrom, reason
             );
         }
+    }
+
+    /// @dev Subclass hook identifying the payload beneficiary allowed to
+    /// self-execute `lzCompose` if the LayerZero Executor stalls or rotates.
+    /// Must never revert on malformed payloads (return false instead).
+    function _isAuthorizedSelfExecutor(
+        address executor,
+        bytes calldata userPayload,
+        uint32 srcEid,
+        bytes32 composeFrom
+    ) internal view virtual returns (bool);
+
+    /// @dev Optional pre-consume validation hook run after `_executor`
+    /// authorization and before `consumedComposeGuid[_guid] = true`.
+    function _beforeConsumeCompose(
+        bytes calldata
+    ) internal view virtual { }
+
+    /// @dev Safely decode a canonical Solidity ABI `address` word at `offset`
+    /// in `data` without reverting on short slices, dirty upper bits, or zero.
+    function _tryDecodeAddressWord(
+        bytes calldata data,
+        uint256 offset
+    ) internal pure returns (bool ok, address addr) {
+        if (data.length < 32 || offset > data.length - 32) {
+            return (false, address(0));
+        }
+        uint256 word = uint256(bytes32(data[offset:offset + 32]));
+        if ((word >> 160) != 0) return (false, address(0));
+        addr = address(uint160(word));
+        if (addr == address(0)) return (false, address(0));
+        return (true, addr);
     }
 
     /// @dev Self-callable inner dispatcher. Reverts on validation /
@@ -176,6 +231,55 @@ abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
 
     function sourceEids() external view returns (uint32[] memory) {
         return _sourceEids;
+    }
+
+    /// @notice Enumerate the currently-allowed LayerZero compose executors.
+    function executors() external view returns (address[] memory) {
+        return _executors;
+    }
+
+    function setWhitelistedExecutor(
+        address executor,
+        bool whitelisted
+    ) external onlyAdmin {
+        _setWhitelistedExecutor(executor, whitelisted);
+    }
+
+    /// @notice Emergency-disable an executor without waiting on governance.
+    /// Re-enabling still requires the admin path.
+    function emergencyDisableExecutor(
+        address executor
+    ) external onlyGuardianOrAdmin {
+        _setWhitelistedExecutor(executor, false);
+    }
+
+    function _setWhitelistedExecutor(
+        address executor,
+        bool whitelisted
+    ) internal {
+        if (whitelisted && executor == address(0)) {
+            revert ZeroAddress();
+        }
+        bool currentlyAllowed = whitelistedExecutors[executor];
+        if (currentlyAllowed == whitelisted) return;
+
+        whitelistedExecutors[executor] = whitelisted;
+        if (whitelisted) {
+            _executorIndexPlusOne[executor] = _executors.length + 1;
+            _executors.push(executor);
+        } else {
+            uint256 indexPlusOne = _executorIndexPlusOne[executor];
+            uint256 index = indexPlusOne - 1;
+            uint256 lastIndex = _executors.length - 1;
+            if (index != lastIndex) {
+                address last = _executors[lastIndex];
+                _executors[index] = last;
+                _executorIndexPlusOne[last] = index + 1;
+            }
+            _executors.pop();
+            delete _executorIndexPlusOne[executor];
+        }
+        emit WhitelistedExecutorSet(executor, whitelisted);
     }
 
     function setWhitelistedPool(
@@ -253,7 +357,8 @@ abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
     function _authorizeCompose(
         address _from,
         bytes32 _guid,
-        bytes calldata _message
+        bytes calldata _message,
+        address _executor
     )
         internal
         returns (
@@ -272,23 +377,33 @@ abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
             revert NotWhitelistedSourceEid(srcEid);
         }
 
+        composeFrom = OFTComposeMsgCodec.composeFrom(_message);
+        userPayload = OFTComposeMsgCodec.composeMsg(_message);
+
+        if (
+            !whitelistedExecutors[_executor] && _executor != admin
+                && !_isAuthorizedSelfExecutor(
+                    _executor, userPayload, srcEid, composeFrom
+                )
+        ) {
+            revert UnauthorizedExecutor(_executor);
+        }
+
+        _beforeConsumeCompose(userPayload);
+
         // Mark the compose guid as consumed. The flag only persists across
-        // a downstream revert when the **caller** (each Stargate adapter's
-        // `lzCompose`) wraps the downstream processing in a try/catch
-        // self-call so the outer transaction does not revert. Without that
-        // pattern, the outer revert would roll back this assignment and the
-        // LayerZero compose would remain replayable.
+        // a downstream revert when the outer `lzCompose` catches a non-OOG
+        // revert without reverting. An OOG revert or any pre-consume check
+        // above rolls back this assignment so `EndpointV2.composeQueue` stays
+        // retriable.
         if (consumedComposeGuid[_guid]) {
             revert ComposeAlreadyConsumed(_guid);
         }
         consumedComposeGuid[_guid] = true;
         emit ComposeGuidConsumed(_guid);
 
-        composeFrom = OFTComposeMsgCodec.composeFrom(_message);
-
         token = poolTokens[_from];
         amountLD = OFTComposeMsgCodec.amountLD(_message);
-        userPayload = OFTComposeMsgCodec.composeMsg(_message);
     }
 
     /// @notice Admin handle to invalidate a compose `_guid` so it can

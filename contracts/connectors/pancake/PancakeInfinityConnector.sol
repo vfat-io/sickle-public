@@ -136,11 +136,27 @@ contract PancakeInfinityConnector is INftLiquidityConnector, INftFarmConnector {
             _increaseLiquidity(addLiquidityParams);
         }
 
-        // Revoke approvals
+        // Revoke both approval legs. The position manager pulls only what
+        // the mint or increase needs, so its Permit2 grant can keep a
+        // remainder; zero it explicitly, including for fixed-infinity tokens
+        // whose ERC20 -> Permit2 leg stays infinite.
         if (addLiquidityParams.pool.token0 != PANCAKE_ETH) {
             _revokeTokenForPermit2(addLiquidityParams.pool.token0);
+            _revokePermit2ForManager(
+                addLiquidityParams.pool.token0, address(addLiquidityParams.nft)
+            );
         }
         _revokeTokenForPermit2(addLiquidityParams.pool.token1);
+        _revokePermit2ForManager(
+            addLiquidityParams.pool.token1, address(addLiquidityParams.nft)
+        );
+    }
+
+    function _revokePermit2ForManager(
+        address token,
+        address manager
+    ) internal {
+        IAllowanceTransfer(permit2).approve(token, manager, 0, 0);
     }
 
     /// @dev Tokens that fix their Permit2 allowance at infinity (Solady's
@@ -444,10 +460,12 @@ contract PancakeInfinityConnector is INftLiquidityConnector, INftFarmConnector {
             uint8(Actions.BURN_POSITION), uint8(Actions.TAKE_PAIR)
         );
         bytes[] memory params = new bytes[](2);
+        // Both caller minima bind the burn, as they do a partial decrease;
+        // `removeLiquidity` already checked that they fit in uint128.
         params[0] = abi.encode(
             removeLiquidityParams.tokenId,
-            uint128(0),
-            uint128(0),
+            uint128(removeLiquidityParams.amount0Min),
+            uint128(removeLiquidityParams.amount1Min),
             extraData.hookData
         );
         params[1] =

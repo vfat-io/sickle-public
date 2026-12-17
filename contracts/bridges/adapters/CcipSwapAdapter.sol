@@ -3,7 +3,9 @@ pragma solidity ^0.8.17;
 import { SwapStep } from "contracts/dex/SwapTypes.sol";
 
 import { CcipAdapterBase } from "./CcipAdapterBase.sol";
-import { BridgeSwapReceiver } from "contracts/bridges/BridgeSwapReceiver.sol";
+import {
+    ILegacyBridgeSwapReceiver
+} from "contracts/bridges/interfaces/IBridgeSwapExecutor.sol";
 import { SwapRouter } from "contracts/SwapRouter.sol";
 import {
     CcipClient
@@ -24,7 +26,7 @@ contract CcipSwapAdapter is CcipAdapterBase {
         address recipient
     );
 
-    BridgeSwapReceiver public immutable receiver;
+    ILegacyBridgeSwapReceiver public immutable receiver;
 
     constructor(
         address receiver_,
@@ -32,7 +34,7 @@ contract CcipSwapAdapter is CcipAdapterBase {
         address guardian_
     ) CcipAdapterBase(admin_, guardian_) {
         if (receiver_ == address(0)) revert ZeroAddress();
-        receiver = BridgeSwapReceiver(payable(receiver_));
+        receiver = ILegacyBridgeSwapReceiver(receiver_);
     }
 
     function ccipReceive(
@@ -53,8 +55,7 @@ contract CcipSwapAdapter is CcipAdapterBase {
             uint256 nativeGasDrop,
             uint256 swapDeadline
         ) = abi.decode(
-            message.data,
-            (address, SwapStep[], uint256, uint256, uint256)
+            message.data, (address, SwapStep[], uint256, uint256, uint256)
         );
 
         uint256 forwarded = _forwardDelivered(

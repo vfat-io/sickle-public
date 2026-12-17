@@ -23,6 +23,8 @@ struct BinShiftConfig {
 }
 
 struct BinSettings {
+    /// @dev Retired top-up flag; retained for registry wire/storage
+    /// compatibility.
     bool autoDeposit;
     bool automateRewards;
     RewardConfig rewardConfig;

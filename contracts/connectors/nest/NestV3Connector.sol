@@ -59,6 +59,11 @@ contract NestV3Connector is UniswapV3Connector {
         });
     }
 
+    /// @dev Nest's factory is an upgradeable proxy whose `poolDeployer` can
+    /// change. `computePoolAddress` derives from the current deployer, so after
+    /// the 2026-12-07 upgrade it returns a codeless address for every pool the
+    /// previous deployer created. `createPool` records each pool in
+    /// `poolByPair`, which therefore resolves pools from either deployer.
     function positionPoolKey(
         address poolFactory,
         address nftManager,
@@ -68,7 +73,7 @@ contract NestV3Connector is UniswapV3Connector {
             IAlgebraNonfungiblePositionManager(nftManager).positions(tokenId);
         return NftPoolKey({
             poolAddress: IAlgebraFactory(poolFactory)
-                .computePoolAddress(token0, token1),
+                .poolByPair(token0, token1),
             poolId: bytes32(0) // Uniswap V4 only
         });
     }

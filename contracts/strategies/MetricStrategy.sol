@@ -21,6 +21,7 @@ import {
 } from "contracts/interfaces/external/metric/IMetricOmm.sol";
 import {
     MetricIncrease,
+    MetricPosition,
     MetricWithdraw,
     MetricOutput
 } from "contracts/structs/MetricStrategyStructs.sol";
@@ -51,6 +52,7 @@ contract MetricStrategy is StrategyModule {
     ITransferLib public immutable transferLib;
     ISwapLib public immutable swapLib;
     IFeesLib public immutable feesLib;
+    address public immutable strategyAddress;
 
     constructor(
         SickleFactory factory_,
@@ -70,6 +72,7 @@ contract MetricStrategy is StrategyModule {
         transferLib = libraries.transferLib;
         swapLib = libraries.swapLib;
         feesLib = libraries.feesLib;
+        strategyAddress = address(this);
     }
 
     function deposit(
@@ -109,12 +112,14 @@ contract MetricStrategy is StrategyModule {
     function _increase(
         Sickle sickle,
         MetricIncrease calldata params
-    ) private {
+    ) internal {
         (address connector, MetricPoolImmutables memory info) =
             _connector(params.liquidity.position.pool);
         if (params.tokensIn.length != params.amountsIn.length) {
             revert InvalidParameters();
         }
+        uint256 value = _depositValue(params);
+        _beforeIncrease(sickle, params.liquidity.position);
         if (params.tokensIn.length != 0) {
             _call(
                 sickle,
@@ -124,15 +129,15 @@ contract MetricStrategy is StrategyModule {
                     (
                         params.tokensIn,
                         params.amountsIn,
-                        address(this),
+                        strategyAddress,
                         params.swaps.length == 0
                             ? bytes4(0)
                             : MetricStrategyFees.Deposit
                     )
                 ),
-                msg.value
+                value
             );
-        } else if (msg.value != 0) {
+        } else if (value != 0) {
             revert InvalidParameters();
         }
         for (uint256 i; i < params.swaps.length; ++i) {
@@ -151,8 +156,24 @@ contract MetricStrategy is StrategyModule {
             ),
             0
         );
+        _afterIncrease(
+            sickle, params.liquidity.position, params.liquidity.weights.binIdxs
+        );
         _sweep(sickle, params.sweepTokens);
         _sweepPoolTokens(sickle, info);
+    }
+
+    function _depositValue(
+        MetricIncrease calldata params
+    ) private view returns (uint256) {
+        if (address(this) == strategyAddress) return msg.value;
+        for (uint256 i; i < params.tokensIn.length; ++i) {
+            address token = params.tokensIn[i];
+            if (token == address(0) || token == NATIVE) {
+                return params.amountsIn[i];
+            }
+        }
+        return 0;
     }
 
     function _withdraw(
@@ -172,6 +193,7 @@ contract MetricStrategy is StrategyModule {
             ),
             0
         );
+        _afterWithdraw(sickle, params.liquidity.position);
         if (params.swaps.length != 0) {
             _withdrawFee(sickle, info.token0, before0);
             _withdrawFee(sickle, info.token1, before1);
@@ -224,7 +246,7 @@ contract MetricStrategy is StrategyModule {
             address(feesLib),
             abi.encodeCall(
                 IFeesLib.chargeFee,
-                (address(this), MetricStrategyFees.Withdraw, token, received)
+                (strategyAddress, MetricStrategyFees.Withdraw, token, received)
             ),
             0
         );
@@ -313,12 +335,28 @@ contract MetricStrategy is StrategyModule {
         );
     }
 
+    function _beforeIncrease(
+        Sickle,
+        MetricPosition calldata
+    ) internal virtual { }
+
+    function _afterIncrease(
+        Sickle,
+        MetricPosition calldata,
+        int256[] calldata
+    ) internal virtual { }
+
+    function _afterWithdraw(
+        Sickle,
+        MetricPosition calldata
+    ) internal virtual { }
+
     function _call(
         Sickle sickle,
         address target,
         bytes memory callData,
         uint256 value
-    ) private {
+    ) internal {
         address[] memory targets = new address[](1);
         bytes[] memory data = new bytes[](1);
         targets[0] = target;

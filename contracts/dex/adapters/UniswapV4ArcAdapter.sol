@@ -106,7 +106,7 @@ contract UniswapV4ArcAdapter is DexAdapterBase {
     function _swap(
         SwapStep calldata step,
         uint256 amountIn
-    ) internal override returns (uint256) {
+    ) internal virtual override returns (uint256) {
         PoolKey memory poolKey = abi.decode(step.dexData, (PoolKey));
         if (poolKey.hooks != IHooks(address(0))) {
             allowlist.requireAllowedHook(address(poolKey.hooks));

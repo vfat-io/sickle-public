@@ -139,7 +139,9 @@ contract BridgeSwapReceiver is GuardianAdmin {
 
     /// ADAPTER ENTRY POINT ///
 
-    /// @notice Execute a swap with bridged tokens. Callable only by
+    /// @notice Legacy graceful entrypoint retained for existing adapters.
+    /// New adapters own recovery policy and use executeSwapStrict instead.
+    /// Callable only by
     /// whitelisted adapters which have already transferred tokens here.
     /// @param nativeGasDrop Native gas to leave for `recipient` on this
     /// callback execution chain, denominated in wei. Supported only when
@@ -167,6 +169,32 @@ contract BridgeSwapReceiver is GuardianAdmin {
             minAmountOut,
             nativeGasDrop,
             swapDeadline
+        );
+    }
+
+    /// @notice Generic execution: revert the entire operation on failure.
+    /// Adapters own authentication, delivery, replay and recovery policy.
+    function executeSwapStrict(
+        address token,
+        uint256 amount,
+        address recipient,
+        SwapStep[] calldata swapSteps,
+        uint256 minAmountOut,
+        uint256 nativeGasDrop,
+        uint256 swapDeadline
+    ) external {
+        _onlyWhitelistedAdapter();
+        (address tokenOut, uint256 swapAmount, uint256 amountOut) = this.swapExternal(
+            token,
+            amount,
+            recipient,
+            swapSteps,
+            minAmountOut,
+            nativeGasDrop,
+            swapDeadline
+        );
+        emit BridgeSwapExecuted(
+            recipient, token, tokenOut, swapAmount, amountOut
         );
     }
 

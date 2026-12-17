@@ -42,4 +42,8 @@ contract Erc6909FarmStrategy is NftFarmStrategy {
         return
             super._getRebalanceFee(nft, IUniswapV3Pool(address(nft)), tokenId);
     }
+
+    function _usesERC6909() internal pure override returns (bool) {
+        return true;
+    }
 }

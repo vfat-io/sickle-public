@@ -5,8 +5,8 @@ import { SafeTransferLib } from "solmate/utils/SafeTransferLib.sol";
 import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
 import { Admin } from "contracts/base/Admin.sol";
 import {
-    BridgeDepositStrategy
-} from "contracts/strategies/BridgeDepositStrategy.sol";
+    ILegacyBridgeDeposit
+} from "contracts/bridges/interfaces/ILegacyBridgeDeposit.sol";
 
 /// @notice Minimal slice of the LayerZero v1 wrapped-asset bridge ABI.
 /// @dev `OriginalTokenBridge` is the source-side LZ v1 contract published by
@@ -71,7 +71,6 @@ interface IOriginalTokenBridge {
 /// (42793) returns `address(0)`.
 contract EtherlinkLzDepositSender is Admin {
     /// ERRORS ///
-
     error ZeroAddress();
     error ZeroAmount();
     error UnsupportedToken();
@@ -84,7 +83,7 @@ contract EtherlinkLzDepositSender is Admin {
     /// this event on `(destChainId, sickleOwner, intentId)` and replay the
     /// EIP-712 intent on the destination chain once the LZ message
     /// finalizes and the wrapped tokens are minted to `predictedSickle`.
-    /// @dev `paramsBlob` is `abi.encode(BridgeDepositStrategy.DepositParams)`
+    /// @dev `paramsBlob` is `abi.encode(ILegacyBridgeDeposit.DepositParams)`
     /// so keepers can `abi.decode` it without needing this contract's ABI.
     /// @dev Both source and destination tokens are emitted because the
     /// signed-intent destination call
@@ -227,7 +226,7 @@ contract EtherlinkLzDepositSender is Admin {
         address etherlinkToken,
         address sickleOwner,
         uint256 amount,
-        BridgeDepositStrategy.DepositParams calldata params,
+        ILegacyBridgeDeposit.DepositParams calldata params,
         bytes32 intentId,
         uint256 deadline,
         bytes calldata signature,
@@ -248,7 +247,9 @@ contract EtherlinkLzDepositSender is Admin {
         );
         SafeTransferLib.safeApprove(l1Token, address(lzBridge), amount);
 
-        address sickle = _bridgeAndComputeSickle(l1Token, amount, sickleOwner, adapterParams);
+        address sickle = _bridgeAndComputeSickle(
+            l1Token, amount, sickleOwner, adapterParams
+        );
 
         _emitDepositSent(
             l1Token,

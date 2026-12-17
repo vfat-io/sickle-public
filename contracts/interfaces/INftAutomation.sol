@@ -13,8 +13,8 @@ import {
 } from "contracts/structs/NftFarmStrategyStructs.sol";
 
 interface INftAutomation {
-    /// @dev The caller must pass the live vault position. Implementations only
-    /// validate that the position tokenId and add-liquidity target match.
+    /// @dev Legacy typed ABI retained for deployed Automation compatibility.
+    /// Current family strategies always revert: use an AutoDeposit order.
     function depositFor(
         Sickle sickle,
         NftPosition calldata position,

@@ -1,42 +1,33 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.17;
 
-import {
-    ReentrancyGuard
-} from "@openzeppelin/contracts/security/ReentrancyGuard.sol";
 import { Sickle } from "contracts/Sickle.sol";
+import { DelegateModule } from "contracts/modules/DelegateModule.sol";
 import {
     CrossFarmMoveStrategy
 } from "contracts/strategies/CrossFarmMoveStrategy.sol";
-import { MoveToNft } from "contracts/structs/CrossFarmMoveStructs.sol";
-import { NftSettings } from "contracts/structs/NftSettingsStructs.sol";
-import { NftAddLiquidity } from "contracts/structs/NftLiquidityStructs.sol";
-import { SwapParams } from "contracts/structs/SwapStructs.sol";
+import {
+    AeroMigrationSettingsLib
+} from "contracts/libraries/AeroMigrationSettingsLib.sol";
 import {
     INonfungiblePositionManager
 } from "contracts/interfaces/external/uniswap/INonfungiblePositionManager.sol";
 import {
-    ICLPoolFactory
-} from "contracts/interfaces/external/aerodrome/ICLPoolFactory.sol";
-import {
     IAeroFactoryRegistry
 } from "contracts/interfaces/external/aero/IAeroFactoryRegistry.sol";
+import { MoveToNft } from "contracts/structs/CrossFarmMoveStructs.sol";
+import { NftKey, NftSettings } from "contracts/structs/NftSettingsStructs.sol";
+import { NftAddLiquidity } from "contracts/structs/NftLiquidityStructs.sol";
 import {
-    IAeroPool,
-    AERO_CL
-} from "contracts/interfaces/external/aero/IAeroPool.sol";
-import {
-    SlipstreamAddLiquidityExtraData
-} from "contracts/connectors/velodrome/SlipstreamNftConnector.sol";
+    CompoundMember,
+    AeroMigrationSource,
+    AeroMigrationDestination
+} from "contracts/structs/AeroMigrationSettingsStructs.sol";
 
-/// @notice Atomically migrates independent Sickle positions into
-/// separate Aero CL NFTs on this chain. Each leg uses the pinned Move
-/// strategy's harvesting, liquidity, fee and settings logic, with the wallet
-/// owner intact.
-/// @dev Whitelist this contract as a Sickle caller. The Move implementation and
-/// its libraries must match the Sickle ABI. No wallet top-ups or native
-/// value are accepted; quotes describe existing positions only.
-contract AeroMigrationStrategy is ReentrancyGuard {
+/// @notice Migrate one source per new Aero NFT, preserving the owner's Sickle.
+/// @dev Each leg supplies its sweep list and slippage bounds. This contract is
+/// the Sickle caller and emitter. Move's immutable address remains the fee key.
+contract AeroMigrationStrategy is DelegateModule {
     struct Migration {
         MoveToNft move;
         NftSettings settings;
@@ -46,18 +37,13 @@ contract AeroMigrationStrategy is ReentrancyGuard {
     CrossFarmMoveStrategy public immutable moveStrategy;
     INonfungiblePositionManager public immutable aeroNftManager;
     IAeroFactoryRegistry public immutable aeroFactoryRegistry;
-    address internal immutable self;
+    AeroMigrationSettingsLib public immutable settingsLib;
 
     error InvalidConfiguration();
-    error DirectCallRequired();
     error InvalidBatchSize();
-    error Expired();
     error InvalidSource();
-    error DuplicateSource();
-    error WalletInputsNotSupported();
     error InvalidDestination();
-    error MissingSweepToken(address token);
-    error UnexpectedNftSupply();
+    error SettingsMigrationRequired();
 
     event PositionMigrated(
         address indexed owner,
@@ -68,214 +54,120 @@ contract AeroMigrationStrategy is ReentrancyGuard {
     );
 
     constructor(
-        CrossFarmMoveStrategy moveStrategy_,
-        INonfungiblePositionManager aeroNftManager_,
-        IAeroFactoryRegistry aeroFactoryRegistry_
+        CrossFarmMoveStrategy move_,
+        INonfungiblePositionManager nft_,
+        IAeroFactoryRegistry registry_,
+        AeroMigrationSettingsLib settings_
     ) {
         if (
-            address(moveStrategy_).code.length == 0
-                || address(aeroNftManager_).code.length == 0
-                || address(aeroFactoryRegistry_).code.length == 0
+            address(move_).code.length == 0 || address(nft_).code.length == 0
+                || address(registry_).code.length == 0
+                || (address(settings_) != address(0)
+                    && (address(settings_).code.length == 0
+                        || settings_.moveStrategy() != move_))
         ) revert InvalidConfiguration();
-        moveStrategy = moveStrategy_;
-        aeroNftManager = aeroNftManager_;
-        aeroFactoryRegistry = aeroFactoryRegistry_;
-        self = address(this);
+        moveStrategy = move_;
+        aeroNftManager = nft_;
+        aeroFactoryRegistry = registry_;
+        settingsLib = settings_;
     }
 
-    /// @notice Each array item has exactly one source and mints a distinct NFT.
-    /// A failed validation, swap, mint or stake reverts the entire batch.
-    /// @return tokenIds New Aero NFT IDs, in the same order as the input legs.
     function migrate(
+        Migration[] calldata migrations
+    ) external returns (uint256[] memory) {
+        if (address(settingsLib) != address(0)) {
+            revert SettingsMigrationRequired();
+        }
+        return _migrate(moveStrategy.getSickle(msg.sender), migrations);
+    }
+
+    function migrateWithSettings(
         Migration[] calldata migrations,
-        uint256 deadline
-    ) external virtual nonReentrant returns (uint256[] memory tokenIds) {
-        return _migrate(migrations, deadline);
+        uint256[] calldata compoundTargetLegs,
+        CompoundMember[] calldata compoundMembers
+    ) external returns (uint256[] memory tokenIds) {
+        Sickle sickle = moveStrategy.getSickle(msg.sender);
+        AeroMigrationSource[] memory sources = settingsLib.prepare(
+            sickle, migrations, compoundTargetLegs, compoundMembers
+        );
+        tokenIds = _migrate(sickle, migrations);
+        AeroMigrationDestination[] memory destinations =
+            new AeroMigrationDestination[](tokenIds.length);
+        for (uint256 i; i < tokenIds.length; ++i) {
+            destinations[i] = AeroMigrationDestination(
+                NftKey(sickle, aeroNftManager, tokenIds[i]),
+                migrations[i].move.deposit.farm,
+                address(migrations[i].settings.pool)
+            );
+        }
+        address[] memory targets = new address[](1);
+        bytes[] memory data = new bytes[](1);
+        targets[0] = address(settingsLib);
+        data[0] = abi.encodeCall(
+            AeroMigrationSettingsLib.applySettings,
+            (sources, destinations, compoundTargetLegs, compoundMembers)
+        );
+        sickle.multicall(targets, data);
     }
 
     function _migrate(
-        Migration[] calldata migrations,
-        uint256 deadline
-    ) internal returns (uint256[] memory tokenIds) {
-        if (address(this) != self) revert DirectCallRequired();
+        Sickle sickle,
+        Migration[] calldata migrations
+    ) private returns (uint256[] memory tokenIds) {
         uint256 length = migrations.length;
         if (length == 0) revert InvalidBatchSize();
-        if (block.timestamp > deadline) revert Expired();
-
-        Sickle sickle = moveStrategy.getSickle(msg.sender);
-        bytes32[] memory sourceKeys = new bytes32[](length);
-        // Validate every leg before withdrawing any source.
-        for (uint256 i; i < length; ++i) {
-            sourceKeys[i] = _validate(migrations[i]);
-            for (uint256 j; j < i; ++j) {
-                if (sourceKeys[i] == sourceKeys[j]) revert DuplicateSource();
-            }
-        }
-
         tokenIds = new uint256[](length);
         for (uint256 i; i < length; ++i) {
             Migration calldata leg = migrations[i];
-            uint256 supply = aeroNftManager.totalSupply();
-            // CALL would replace msg.sender with this wrapper and resolve the
-            // wrong Sickle. Only this fixed, stateless Move implementation is
-            // delegated to, and only its typed moveToNft entrypoint is exposed.
-            (bool success, bytes memory result) = address(moveStrategy)
-                .delegatecall(
+            bytes32 sourceKey = _sourceKey(leg.move);
+            NftAddLiquidity calldata mint =
+            leg.move.deposit.increase.zap.addLiquidityParams;
+            address farm = leg.move.deposit.farm.stakingContract;
+            address pool = address(leg.settings.pool);
+            if (
+                leg.move.deposit.nft != aeroNftManager
+                    || mint.nft != aeroNftManager || mint.tokenId != 0
+                    || leg.settings.poolId != bytes32(0) || pool == address(0)
+                    || leg.move.deposit.farm.poolIndex != 0
+                    || (farm != address(aeroNftManager)
+                        && aeroFactoryRegistry.gaugeToTarget(farm) != pool)
+            ) revert InvalidDestination();
+
+            uint256 tokenId = abi.decode(
+                _delegateTo(
+                    address(moveStrategy),
                     abi.encodeCall(
                         CrossFarmMoveStrategy.moveToNft,
                         (leg.move, leg.settings, leg.sweepTokens)
                     )
-                );
-            if (!success) {
-                assembly {
-                    revert(add(result, 32), mload(result))
-                }
-            }
-            if (aeroNftManager.totalSupply() != supply + 1) {
-                revert UnexpectedNftSupply();
-            }
-            // Global enumeration also works after the NFT is staked in a gauge.
-            tokenIds[i] = aeroNftManager.tokenByIndex(supply);
+                ),
+                (uint256)
+            );
+            tokenIds[i] = tokenId;
             emit PositionMigrated(
-                msg.sender,
-                address(sickle),
-                sourceKeys[i],
-                address(leg.settings.pool),
-                tokenIds[i]
+                msg.sender, address(sickle), sourceKey, pool, tokenId
             );
         }
     }
 
-    function _validate(
-        Migration calldata leg
-    ) private view returns (bytes32 sourceKey) {
-        MoveToNft calldata params = leg.move;
-        if (params.farmSources.length + params.nftSources.length != 1) {
+    function _sourceKey(
+        MoveToNft calldata move
+    ) private view returns (bytes32) {
+        if (move.farmSources.length + move.nftSources.length != 1) {
             revert InvalidSource();
         }
+        if (move.farmSources.length == 1) {
+            return keccak256(abi.encode(uint8(0), move.farmSources[0].farm));
+        }
+        INonfungiblePositionManager nft = move.nftSources[0].position.nft;
+        uint256 tokenId = move.nftSources[0].position.tokenId;
         if (
-            params.tokensIn.length != 0 || params.amountsIn.length != 0
-                || params.deposit.increase.tokensIn.length != 0
-                || params.deposit.increase.amountsIn.length != 0
-        ) {
-            revert WalletInputsNotSupported();
-        }
-
-        NftAddLiquidity calldata mint =
-        params.deposit.increase.zap.addLiquidityParams;
-        address pool = address(leg.settings.pool);
-        address factory = aeroFactoryRegistry.targetToFactory(pool);
-        if (
-            params.deposit.nft != aeroNftManager || mint.nft != aeroNftManager
-                || mint.tokenId != 0 || leg.settings.poolId != bytes32(0)
-                || factory == address(0)
-        ) revert InvalidDestination();
-        SlipstreamAddLiquidityExtraData memory extra =
-            abi.decode(mint.extraData, (SlipstreamAddLiquidityExtraData));
-        if (
-            IAeroPool(pool).POOL_TYPE() != AERO_CL
-                || aeroNftManager.factory() != factory
-                || ICLPoolFactory(factory)
-                        .getPool(
-                            mint.pool.token0,
-                            mint.pool.token1,
-                            extra.tickSpacing
-                        ) != pool || params.deposit.farm.poolIndex != 0
-                || (params.deposit.farm.stakingContract
-                        != address(aeroNftManager)
-                    && aeroFactoryRegistry.gaugeToTarget(
-                            params.deposit.farm.stakingContract
-                        ) != pool)
-        ) revert InvalidDestination();
-
-        _requireSweep(leg.sweepTokens, mint.pool.token0);
-        _requireSweep(leg.sweepTokens, mint.pool.token1);
-        _requireSwapSweeps(leg.sweepTokens, params.deposit.increase.zap.swaps);
-        if (params.farmSources.length == 1) {
-            sourceKey = keccak256(
-                abi.encode(
-                    uint8(0),
-                    params.farmSources[0].farm.stakingContract,
-                    params.farmSources[0].farm.poolIndex
-                )
-            );
-            _requireSweeps(
-                leg.sweepTokens,
-                params.farmSources[0].withdraw.zap.removeLiquidityParams.tokens
-            );
-            _requireSweeps(
-                leg.sweepTokens, params.farmSources[0].withdraw.tokensOut
-            );
-            _requireSwapSweeps(
-                leg.sweepTokens, params.farmSources[0].withdraw.zap.swaps
-            );
-            _requireSweeps(
-                leg.sweepTokens, params.farmSources[0].harvest.tokensOut
-            );
-            _requireSwapSweeps(
-                leg.sweepTokens, params.farmSources[0].harvest.swaps
-            );
-        } else {
-            INonfungiblePositionManager nft = params.nftSources[0].position.nft;
-            uint256 tokenId = params.nftSources[0].position.tokenId;
-            if (
-                nft == aeroNftManager
-                    || params.nftSources[0].withdraw.zap.removeLiquidityParams
-                        .nft != nft
-                    || params.nftSources[0].withdraw.zap.removeLiquidityParams
-                            .tokenId != tokenId
-            ) revert InvalidSource();
-            sourceKey = keccak256(abi.encode(uint8(1), nft, tokenId));
-            (,, address token0, address token1,,,,,,,,) = nft.positions(tokenId);
-            _requireSweep(leg.sweepTokens, token0);
-            _requireSweep(leg.sweepTokens, token1);
-            _requireSweeps(
-                leg.sweepTokens, params.nftSources[0].withdraw.tokensOut
-            );
-            _requireSwapSweeps(
-                leg.sweepTokens, params.nftSources[0].withdraw.zap.swaps
-            );
-            _requireSweeps(
-                leg.sweepTokens,
-                params.nftSources[0].harvest.harvest.rewardTokens
-            );
-            _requireSweeps(
-                leg.sweepTokens, params.nftSources[0].harvest.outputTokens
-            );
-            _requireSwapSweeps(
-                leg.sweepTokens, params.nftSources[0].harvest.swaps
-            );
-        }
-    }
-
-    // All declared route tokens must be swept after this leg, including
-    // intermediate swap dust and rewards, before the next leg sees balances.
-    function _requireSweeps(
-        address[] calldata sweepTokens,
-        address[] calldata tokens
-    ) private pure {
-        for (uint256 i; i < tokens.length; ++i) {
-            _requireSweep(sweepTokens, tokens[i]);
-        }
-    }
-
-    function _requireSwapSweeps(
-        address[] calldata sweepTokens,
-        SwapParams[] calldata swaps
-    ) private pure {
-        for (uint256 i; i < swaps.length; ++i) {
-            _requireSweep(sweepTokens, swaps[i].tokenIn);
-            _requireSweep(sweepTokens, swaps[i].tokenOut);
-        }
-    }
-
-    function _requireSweep(
-        address[] calldata tokens,
-        address token
-    ) private pure {
-        for (uint256 i; i < tokens.length; ++i) {
-            if (tokens[i] == token) return;
-        }
-        revert MissingSweepToken(token);
+            nft == aeroNftManager
+                || move.nftSources[0].withdraw.zap.removeLiquidityParams.nft
+                    != nft
+                || move.nftSources[0].withdraw.zap.removeLiquidityParams.tokenId
+                    != tokenId
+        ) revert InvalidSource();
+        return keccak256(abi.encode(uint8(1), nft, tokenId));
     }
 }

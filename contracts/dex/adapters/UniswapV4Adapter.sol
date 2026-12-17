@@ -116,7 +116,7 @@ contract UniswapV4Adapter is DexAdapterBase {
         SwapStep calldata step,
         PoolKey memory poolKey,
         uint256 amountIn
-    ) internal pure returns (bytes memory) {
+    ) internal view virtual returns (bytes memory) {
         (address currency0, address currency1) = step.tokenIn < step.tokenOut
             ? (step.tokenIn, step.tokenOut)
             : (step.tokenOut, step.tokenIn);

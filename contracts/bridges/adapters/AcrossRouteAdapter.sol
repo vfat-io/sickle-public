@@ -31,8 +31,8 @@ contract AcrossRouteAdapter is BridgeAdapterBase, IAcrossMessageHandler {
             _forwardAvailable(tokenSent, address(receiver), amount);
         // Across's `handleV3AcrossMessage` does not surface the source-chain
         // sender, so we pass `bytes32(0)`. Any second-hop selector that
-        // declares `originatorOffset > 0` (e.g. Stargate deposits) will revert
-        // here, which is correct — Across-routed deposits cannot be
+        // declares `requiresOriginator == true` (e.g. Stargate deposits) will
+        // revert here, which is correct — Across-routed deposits cannot be
         // authenticated, so admins must not register such selectors for Across
         // routes.
         receiver.executeRoute(

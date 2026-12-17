@@ -2,8 +2,8 @@
 pragma solidity ^0.8.17;
 
 import {
-    BridgeDepositStrategy
-} from "contracts/strategies/BridgeDepositStrategy.sol";
+    ILegacyBridgeDeposit
+} from "contracts/bridges/interfaces/ILegacyBridgeDeposit.sol";
 import { SickleRegistry } from "contracts/SickleRegistry.sol";
 
 /// @title BridgeKeeperRouter
@@ -119,7 +119,7 @@ contract BridgeKeeperRouter {
         address owner,
         address token,
         uint256 amount,
-        BridgeDepositStrategy.DepositParams calldata params,
+        ILegacyBridgeDeposit.DepositParams calldata params,
         bytes32 intentId,
         uint256 deadline,
         bytes calldata signature
@@ -127,7 +127,7 @@ contract BridgeKeeperRouter {
         if (!registry.isWhitelistedCaller(strategy)) {
             revert StrategyNotWhitelisted(strategy);
         }
-        BridgeDepositStrategy(strategy)
+        ILegacyBridgeDeposit(strategy)
             .depositFromSickleWithSignature(
                 owner, token, amount, params, intentId, deadline, signature
             );

@@ -51,6 +51,16 @@ interface IBalancerV3Vault {
         address pool
     ) external view returns (uint256[] memory balancesLiveScaled18);
 
+    function getPoolTokenRates(
+        address pool
+    )
+        external
+        view
+        returns (
+            uint256[] memory decimalScalingFactors,
+            uint256[] memory tokenRates
+        );
+
     function getHooksConfig(
         address pool
     ) external view returns (BalancerV3HooksConfig memory);
@@ -62,4 +72,9 @@ interface IBalancerV3Vault {
     function getReservesOf(
         address token
     ) external view returns (uint256);
+}
+
+/// @notice Vault binding exposed by Balancer-family liquidity connectors.
+interface IBalancerV3VaultProvider {
+    function VAULT() external view returns (IBalancerV3Vault);
 }

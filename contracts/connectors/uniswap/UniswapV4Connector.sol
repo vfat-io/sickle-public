@@ -150,9 +150,10 @@ contract UniswapV4Connector is INftLiquidityConnector, INftFarmConnector {
     function _hasFixedPermit2Allowance(
         address token
     ) internal view returns (bool) {
-        return Permit2AllowanceLib.hasFixedAllowance(
-            token, address(this), PERMIT_2
-        );
+        return
+            Permit2AllowanceLib.hasFixedAllowance(
+                token, address(this), PERMIT_2
+            );
     }
 
     function _approveTokenForPermit2(
@@ -185,7 +186,8 @@ contract UniswapV4Connector is INftLiquidityConnector, INftFarmConnector {
     function removeLiquidity(
         NftRemoveLiquidity memory removeLiquidityParams
     )
-        external
+        public
+        virtual
         override
         checkAmountsForOverflow(
             removeLiquidityParams.amount0Min, removeLiquidityParams.amount1Min
@@ -441,8 +443,8 @@ contract UniswapV4Connector is INftLiquidityConnector, INftFarmConnector {
         bytes[] memory params = new bytes[](2);
         params[0] = abi.encode(
             removeLiquidityParams.tokenId,
-            uint128(0),
-            uint128(0),
+            uint128(removeLiquidityParams.amount0Min),
+            uint128(removeLiquidityParams.amount1Min),
             extraData.hookData
         );
         params[1] =
@@ -533,7 +535,7 @@ contract UniswapV4Connector is INftLiquidityConnector, INftFarmConnector {
         address, // nftManager
         address, // pool
         uint256 tokenId
-    ) external view override returns (uint256 fees0, uint256 fees1) {
+    ) external view virtual override returns (uint256 fees0, uint256 fees1) {
         (PoolKey memory poolKey,) =
             positionManager.getPoolAndPositionInfo(tokenId);
 
