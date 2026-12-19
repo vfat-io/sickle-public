@@ -328,6 +328,9 @@ contract EkuboFarmStrategy is
         EkuboPosition memory target =
             _resolveTarget(sickle, params.deposit.zap.addLiquidityParams);
         if (target.samePosition(params.position)) revert InvalidTarget();
+        if (target.liquidity() != 0) {
+            revert EkuboSettingsRegistry.RebalanceTargetOccupied();
+        }
         _harvest(
             sickle,
             params.position,
@@ -536,6 +539,9 @@ contract EkuboFarmStrategy is
         bytes4 harvestFee
     ) private {
         if (target.samePosition(params.position)) revert InvalidTarget();
+        if (target.liquidity() != 0) {
+            revert EkuboSettingsRegistry.RebalanceTargetOccupied();
+        }
         _harvest(sickle, params.position, params.harvest, harvestFee);
         _withdrawFull(
             sickle,

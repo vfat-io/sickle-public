@@ -33,6 +33,8 @@ import {
 /// router call, meaning `TAKE_ALL` delivers output back into
 /// `SwapRouter` without an intermediate sweep.
 contract UniswapV4Adapter is DexAdapterBase {
+    error PartialFill();
+
     uint8 internal constant V4_SWAP = 0x10;
 
     address public constant PERMIT2 =
@@ -86,6 +88,7 @@ contract UniswapV4Adapter is DexAdapterBase {
             inputs[0] = input;
 
             uint256 value = step.tokenIn == address(0) ? amountIn : 0;
+            uint256 routerEthBefore = value > 0 ? step.router.balance : 0;
             _adapterCall(
                 step.router,
                 value,
@@ -94,6 +97,9 @@ contract UniswapV4Adapter is DexAdapterBase {
                     (abi.encodePacked(V4_SWAP), inputs, block.timestamp)
                 )
             );
+            if (value > 0 && step.router.balance > routerEthBefore) {
+                revert PartialFill();
+            }
         }
 
         if (step.tokenIn != address(0)) {

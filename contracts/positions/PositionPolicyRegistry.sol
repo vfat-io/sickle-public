@@ -308,6 +308,7 @@ contract PositionPolicyRegistry is ISettingsModule {
         if (fromSlot == toSlot) return;
         Record memory r = records[fromSlot];
         PositionRef memory oldRef = _nftRef(oldKey);
+        PositionRef memory newRef = _nftRef(newKey);
         bool moveLink = r.linkWritten;
         bool moveDelay = r.delayWritten;
         // An earlier generation stops receiving rebalances once it is
@@ -319,7 +320,7 @@ contract PositionPolicyRegistry is ISettingsModule {
             (bool oldLink, bool oldDelay) =
                 _previousWritten(oldKey.sickle, oldRef);
             (bool newLink, bool newDelay) =
-                _previousWritten(newKey.sickle, _nftRef(newKey));
+                _previousWritten(newKey.sickle, newRef);
             moveLink = moveLink || (oldLink && !newLink);
             moveDelay = moveDelay || (oldDelay && !newDelay);
         }
@@ -332,6 +333,7 @@ contract PositionPolicyRegistry is ISettingsModule {
             PositionKinds.NFT,
             fromSlot,
             toSlot,
+            newRef,
             moveLink,
             current,
             moveDelay,
@@ -374,6 +376,7 @@ contract PositionPolicyRegistry is ISettingsModule {
             to.kind,
             fromSlot,
             toSlot,
+            to,
             moveLink,
             current,
             moveDelay,
@@ -460,12 +463,15 @@ contract PositionPolicyRegistry is ISettingsModule {
     }
 
     /// @dev Tombstones the moved fields at `fromSlot` and writes their
-    /// resolved values to `toSlot` under the current epoch.
+    /// resolved values to `toSlot` under the current epoch, without letting a
+    /// move overwrite an active link on `toSlot` or let a smaller/zero exit
+    /// delay weaken a larger active exit delay on `toSlot`.
     function _transfer(
         Sickle sickle,
         bytes32 kind,
         bytes32 fromSlot,
         bytes32 toSlot,
+        PositionRef memory toRef,
         bool moveLink,
         PositionLink memory current,
         bool moveDelay,
@@ -474,18 +480,54 @@ contract PositionPolicyRegistry is ISettingsModule {
         emit PositionMoved(sickle, fromSlot, toSlot);
         if (moveLink) {
             _writeLink(sickle, kind, fromSlot, false, bytes32(0), bytes32(0));
-            _writeLink(
-                sickle,
-                kind,
-                toSlot,
-                current.enabled,
-                current.targetId,
-                current.binding
-            );
+            if (!_writtenLinkEnabled(sickle, toSlot, toRef)) {
+                _writeLink(
+                    sickle,
+                    kind,
+                    toSlot,
+                    current.enabled,
+                    current.targetId,
+                    current.binding
+                );
+            }
         }
         if (moveDelay) {
             _writeDelay(sickle, kind, fromSlot, 0);
-            _writeDelay(sickle, kind, toSlot, delay);
+            if (delay >= _writtenDelay(sickle, toSlot, toRef)) {
+                _writeDelay(sickle, kind, toSlot, delay);
+            }
+        }
+    }
+
+    function _writtenLinkEnabled(
+        Sickle sickle,
+        bytes32 slot,
+        PositionRef memory ref
+    ) private view returns (bool) {
+        Record storage r = records[slot];
+        if (r.linkWritten) return r.enabled;
+        (bool prevLink,) = _previousWritten(sickle, ref);
+        if (!prevLink) return false;
+        try previousRegistry.link(sickle, ref) returns (PositionLink memory l) {
+            return l.enabled;
+        } catch {
+            return false;
+        }
+    }
+
+    function _writtenDelay(
+        Sickle sickle,
+        bytes32 slot,
+        PositionRef memory ref
+    ) private view returns (uint8) {
+        Record storage r = records[slot];
+        if (r.delayWritten) return r.delayMin;
+        (, bool prevDelay) = _previousWritten(sickle, ref);
+        if (!prevDelay) return 0;
+        try previousRegistry.exitDelay(sickle, ref) returns (uint8 d) {
+            return d;
+        } catch {
+            return 0;
         }
     }
 
