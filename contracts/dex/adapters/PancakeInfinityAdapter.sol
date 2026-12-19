@@ -28,6 +28,8 @@ import {
 /// V4 adapter but targets the Pancake Infinity Permit2 deployment and
 /// the Pancake-flavoured `PoolKey`.
 contract PancakeInfinityAdapter is DexAdapterBase {
+    error PartialFill();
+
     // Pancake's UniversalRouter command shares the byte value of
     // Uniswap V4's command (0x10).
     uint8 internal constant INFI_SWAP = 0x10;
@@ -94,6 +96,7 @@ contract PancakeInfinityAdapter is DexAdapterBase {
             inputs[0] = input;
 
             uint256 value = step.tokenIn == address(0) ? amountIn : 0;
+            uint256 routerEthBefore = value > 0 ? step.router.balance : 0;
             _adapterCall(
                 step.router,
                 value,
@@ -102,6 +105,9 @@ contract PancakeInfinityAdapter is DexAdapterBase {
                     (abi.encodePacked(INFI_SWAP), inputs, block.timestamp)
                 )
             );
+            if (value > 0 && step.router.balance > routerEthBefore) {
+                revert PartialFill();
+            }
         }
 
         if (step.tokenIn != address(0)) {

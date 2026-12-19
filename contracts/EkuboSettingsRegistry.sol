@@ -77,6 +77,7 @@ contract EkuboSettingsRegistry {
     error TickOutsideCutoff(int32 tick);
     error RebalanceTargetMismatch();
     error RebalanceTargetUnchanged();
+    error RebalanceTargetOccupied();
     error RebalanceTargetExcludesTick(int32 tick);
     error ShiftMismatch(int256 expectedLower, int256 expectedUpper);
     error ShiftTargetUnchanged();
@@ -92,14 +93,29 @@ contract EkuboSettingsRegistry {
     SickleFactory public immutable factory;
     /// @notice Ekubo Core, the pool singleton every Positions contract locks.
     address public immutable core;
+    /// @notice Registry this one replaces, read through on a local miss so a
+    /// redeploy preserves existing per-range settings. Zero on chains with no
+    /// predecessor.
+    EkuboSettingsRegistry public immutable previousRegistry;
     mapping(bytes32 => EkuboSettings) private settingsMap;
+    /// @notice Keys this registry answers for itself, suppressing the
+    /// `previousRegistry` fallback. Set by every local write, clear, and
+    /// rebalance transfer so cleared or moved entries do not read back through
+    /// `previousRegistry`.
+    mapping(bytes32 => bool) public overridesPrevious;
 
     constructor(
         SickleFactory factory_,
-        address core_
+        address core_,
+        EkuboSettingsRegistry previousRegistry_
     ) {
+        if (address(previousRegistry_) != address(0)) {
+            EkuboKey memory emptyKey;
+            previousRegistry_.getSettings(emptyKey);
+        }
         factory = factory_;
         core = core_;
+        previousRegistry = previousRegistry_;
     }
 
     function _requireSickle(
@@ -119,10 +135,16 @@ contract EkuboSettingsRegistry {
         return keccak256(abi.encode(key));
     }
 
+    /// @notice Settings for `key`, falling back to `previousRegistry` for
+    /// ranges that have never been written or tombstoned here.
     function getSettings(
         EkuboKey memory key
     ) public view returns (EkuboSettings memory) {
-        return settingsMap[keyHash(key)];
+        bytes32 hash = keyHash(key);
+        if (overridesPrevious[hash] || address(previousRegistry) == address(0)) {
+            return settingsMap[hash];
+        }
+        return previousRegistry.getSettings(key);
     }
 
     /* Owner writes */
@@ -169,10 +191,12 @@ contract EkuboSettingsRegistry {
     ) external {
         _requireSickle(from);
         if (to.sickle != from.sickle) revert OnlySickle();
-        bytes32 fromHash = keyHash(from);
-        EkuboSettings memory settings = settingsMap[fromHash];
+        if (_anyEnabled(getSettings(to))) revert RebalanceTargetOccupied();
+        EkuboSettings memory settings = getSettings(from);
         if (!_anyEnabled(settings)) return;
+        bytes32 fromHash = keyHash(from);
         delete settingsMap[fromHash];
+        overridesPrevious[fromHash] = true;
         if (
             settings.autoRebalance
                 && _width(to.position) != _configuredWidth(to, settings)
@@ -180,7 +204,9 @@ contract EkuboSettingsRegistry {
             settings.autoRebalance = false;
             delete settings.rebalanceConfig;
         }
-        settingsMap[keyHash(to)] = settings;
+        bytes32 toHash = keyHash(to);
+        settingsMap[toHash] = settings;
+        overridesPrevious[toHash] = true;
         emit EkuboSettingsTransferred(from, to);
         emit EkuboSettingsSet(to, settings);
     }
@@ -258,6 +284,10 @@ contract EkuboSettingsRegistry {
         if (_width(target) != _configuredWidth(key, settings)) {
             revert InvalidWidth(_width(target), _configuredWidth(key, settings));
         }
+        if (
+            target.liquidity() != 0
+                || _anyEnabled(getSettings(EkuboKey(key.sickle, target)))
+        ) revert RebalanceTargetOccupied();
 
         (uint256 sqrtRatioX128, int32 tick) = _poolPrice(old);
         bool up = _rebalanceDirection(settings.rebalanceConfig, old, tick);
@@ -406,7 +436,9 @@ contract EkuboSettingsRegistry {
             return;
         }
         _requireLive(key);
-        settingsMap[keyHash(key)] = settings;
+        bytes32 hash = keyHash(key);
+        settingsMap[hash] = settings;
+        overridesPrevious[hash] = true;
         emit EkuboSettingsSet(key, settings);
     }
 
@@ -414,9 +446,10 @@ contract EkuboSettingsRegistry {
         EkuboKey memory key
     ) private {
         bytes32 hash = keyHash(key);
-        if (!_anyEnabled(settingsMap[hash])) return;
+        bool hadSettings = _anyEnabled(getSettings(key));
         delete settingsMap[hash];
-        emit EkuboSettingsCleared(key);
+        overridesPrevious[hash] = true;
+        if (hadSettings) emit EkuboSettingsCleared(key);
     }
 
     function _anyEnabled(

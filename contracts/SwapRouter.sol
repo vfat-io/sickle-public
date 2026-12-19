@@ -239,7 +239,7 @@ contract SwapRouter {
         // drain.
         address tokenIn0 = steps[0].tokenIn;
         uint256 tokenInBalanceBefore = tokenIn0 == address(0)
-            ? 0
+            ? address(this).balance - msg.value
             : IERC20(tokenIn0).balanceOf(address(this));
 
         // Execute all steps — use actual received amount (may differ for FOT
@@ -280,19 +280,22 @@ contract SwapRouter {
         address recipient,
         uint256 balanceBefore
     ) internal {
-        if (tokenIn == address(0)) return;
-        // The anti-drain check runs for every route, including the
-        // tokenIn == tokenOut case: a cyclic route (A->B->A) whose adapter
+        // The anti-drain check runs for every route, including native ETH and
+        // the tokenIn == tokenOut case: a cyclic route (A->B->A) whose adapter
         // over-pays tokenIn must not be able to drain the router's
         // pre-existing same-token balance. In an honest same-token swap the
         // output has already been sent by `_applyFeeAndTransfer`, so
         // `residual == 0` and the refund below is a no-op — only a genuine
         // drain trips `ResidualInputConsumed`.
-        uint256 balanceAfter = IERC20(tokenIn).balanceOf(address(this));
+        uint256 balanceAfter = _balanceOf(tokenIn);
         if (balanceAfter < balanceBefore) revert ResidualInputConsumed();
         uint256 residual = balanceAfter - balanceBefore;
         if (residual > 0) {
-            SafeTransferLib.safeTransfer(tokenIn, recipient, residual);
+            if (tokenIn == address(0)) {
+                SafeTransferLib.safeTransferETH(recipient, residual);
+            } else {
+                SafeTransferLib.safeTransfer(tokenIn, recipient, residual);
+            }
         }
     }
 
@@ -330,7 +333,7 @@ contract SwapRouter {
 
         // See `_swap` — same snapshot pattern, mirrored for the split path.
         uint256 tokenInBalanceBefore = tokenIn == address(0)
-            ? 0
+            ? address(this).balance - msg.value
             : IERC20(tokenIn).balanceOf(address(this));
 
         uint256 actualReceived = _pullInput(tokenIn, totalAmountIn);

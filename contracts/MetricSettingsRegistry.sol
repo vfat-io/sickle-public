@@ -236,6 +236,18 @@ contract MetricSettingsRegistry {
         for (uint256 k; k < count; ++k) {
             updated[k] = merged[k];
         }
+        if (
+            saved.settings.autoRebalance
+                && int256(uint256(saved.settings.rebalanceConfig.targetBinsBelow))
+                    > updated[count - 1] - updated[0]
+        ) {
+            saved.settings.autoRebalance = false;
+            delete saved.settings.rebalanceConfig;
+            if (!saved.settings.autoExit) {
+                _clear(sickle, position);
+                return;
+            }
+        }
         saved.bins = updated;
         emit MetricSettingsSet(
             sickle, position.pool, position.salt, saved.settings, updated
@@ -259,6 +271,9 @@ contract MetricSettingsRegistry {
         (, int16 currentBin,,,,,) = provider.slot0(position.pool);
         int256 first = move.removal.deltas.binIdxs[0];
         int256 last = move.removal.deltas.binIdxs[held.length - 1];
+        if (int256(uint256(config.targetBinsBelow)) > last - first) {
+            revert InvalidSettings();
+        }
         if (
             currentBin >= first - int256(uint256(config.bufferBinsBelow))
                 && currentBin <= last + int256(uint256(config.bufferBinsAbove))

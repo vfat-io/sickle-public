@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
 
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { SafeTransferLib } from "solmate/utils/SafeTransferLib.sol";
 import { IHooks } from "contracts/interfaces/external/uniswap/v4/IHooks.sol";
 import {
@@ -84,6 +85,7 @@ contract FablesConnector is
     error InvalidTokenOwner();
     error NotRangeOwner();
     error InvalidRecipient();
+    error AmountBelowMinimum(uint256 index, uint256 amount, uint256 minimum);
 
     IStateView public immutable stateView;
     IFablesPoolRegistry public immutable poolRegistry;
@@ -173,38 +175,7 @@ contract FablesConnector is
             revert InvalidParameters();
         }
 
-        if (addLiquidityParams.pool.token0 != FABLES_ETH) {
-            _approve(addLiquidityParams.pool.token0, address(ledger));
-        }
-        _approve(addLiquidityParams.pool.token1, address(ledger));
-
-        uint256 valueToPass = addLiquidityParams.pool.token0 == FABLES_ETH
-            ? addLiquidityParams.amount0Desired
-            : 0;
-
-        uint128 liquidity = _boundedLiquidity(
-            key.toId(),
-            addLiquidityParams.tickLower,
-            addLiquidityParams.tickUpper,
-            extra.liquidity,
-            addLiquidityParams.amount0Desired,
-            addLiquidityParams.amount1Desired
-        );
-
-        ledger.deposit{ value: valueToPass }(
-            key,
-            addLiquidityParams.tickLower,
-            addLiquidityParams.tickUpper,
-            liquidity,
-            uint128(addLiquidityParams.amount0Desired),
-            uint128(addLiquidityParams.amount1Desired),
-            extra.deadline
-        );
-
-        if (addLiquidityParams.pool.token0 != FABLES_ETH) {
-            _revoke(addLiquidityParams.pool.token0, address(ledger));
-        }
-        _revoke(addLiquidityParams.pool.token1, address(ledger));
+        _deposit(ledger, key, addLiquidityParams, extra);
 
         if (addLiquidityParams.tokenId == 0) {
             FablesConnector(payable(_self))
@@ -217,6 +188,52 @@ contract FablesConnector is
                     )
                 );
         }
+    }
+
+    function _deposit(
+        IFablesLedger ledger,
+        PoolKey memory key,
+        NftAddLiquidity memory addLiquidityParams,
+        FablesExtraData memory extra
+    ) private {
+        address token0 = addLiquidityParams.pool.token0;
+        address token1 = addLiquidityParams.pool.token1;
+        if (token0 != FABLES_ETH) {
+            _approve(token0, address(ledger));
+        }
+        _approve(token1, address(ledger));
+
+        uint128 liquidity = _boundedLiquidity(
+            key.toId(),
+            addLiquidityParams.tickLower,
+            addLiquidityParams.tickUpper,
+            extra.liquidity,
+            addLiquidityParams.amount0Desired,
+            addLiquidityParams.amount1Desired
+        );
+
+        uint256 before0 = _balance(token0);
+        uint256 before1 = _balance(token1);
+
+        ledger.deposit{
+            value: token0 == FABLES_ETH ? addLiquidityParams.amount0Desired : 0
+        }(
+            key,
+            addLiquidityParams.tickLower,
+            addLiquidityParams.tickUpper,
+            liquidity,
+            uint128(addLiquidityParams.amount0Desired),
+            uint128(addLiquidityParams.amount1Desired),
+            extra.deadline
+        );
+
+        if (token0 != FABLES_ETH) {
+            _revoke(token0, address(ledger));
+        }
+        _revoke(token1, address(ledger));
+
+        _requireMinimum(0, _spent(token0, before0), addLiquidityParams.amount0Min);
+        _requireMinimum(1, _spent(token1, before1), addLiquidityParams.amount1Min);
     }
 
     /// @dev A zap can swap through the same pool immediately before adding
@@ -569,6 +586,32 @@ contract FablesConnector is
         address spender
     ) internal {
         SafeTransferLib.safeApprove(token, spender, 0);
+    }
+
+    function _balance(
+        address token
+    ) private view returns (uint256) {
+        return token == FABLES_ETH
+            ? address(this).balance
+            : IERC20(token).balanceOf(address(this));
+    }
+
+    function _spent(
+        address token,
+        uint256 before
+    ) private view returns (uint256) {
+        uint256 current = _balance(token);
+        return before > current ? before - current : 0;
+    }
+
+    function _requireMinimum(
+        uint256 index,
+        uint256 amount,
+        uint256 minimum
+    ) private pure {
+        if (amount < minimum) {
+            revert AmountBelowMinimum(index, amount, minimum);
+        }
     }
 
     function _stakeExtra(

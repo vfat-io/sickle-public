@@ -522,13 +522,15 @@ contract ShiftMath is IShiftMath {
     ///    minimum on that side cannot be met. A zero minimum keeps
     ///    single-sided targets allowed. This enforces the minimums as the
     ///    caller declared them, uniformly across connectors: V3-style
-    ///    position managers check the same minimums inside mint, whereas
-    ///    the V4 / Pancake Infinity / Fables connectors size the mint by a
-    ///    declared liquidity and never read them. There a target the tick
-    ///    has left would otherwise mint single-sided with the surplus swept
-    ///    to the owner, or revert on the amount maximum after the full
-    ///    rebalance body. Rejecting up front is the intended behaviour; a
-    ///    caller that wants a single-sided mint declares a zero minimum.
+    ///    position managers check the same minimums inside mint and
+    ///    FablesConnector enforces them on actual spent balances after
+    ///    bounding liquidity, whereas the V4 and Pancake Infinity connectors
+    ///    size the mint by a declared liquidity and never read them. There a
+    ///    target the tick has left would otherwise mint single-sided with the
+    ///    surplus swept to the owner, or revert on the amount maximum after
+    ///    the full rebalance body. Rejecting up front is the intended
+    ///    behaviour; a caller that wants a single-sided mint declares a zero
+    ///    minimum.
     /// 2. Price window, caller opt-in through `boundedRebalanceFor`: the
     ///    inclusive sqrtPriceX96 window the calldata was built for. Both
     ///    bounds zero declares none (`rebalanceFor`). Sub-tick resolution
