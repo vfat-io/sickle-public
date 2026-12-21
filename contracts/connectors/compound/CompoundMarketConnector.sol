@@ -94,14 +94,21 @@ contract CompoundMarketConnector is ILendingConnector {
         bytes memory // extraData
     ) external override {
         CErc20Interface cToken = CErc20Interface(target);
-        SafeTransferLib.safeApprove(cToken.underlying(), target, amount);
-        uint256 result = cToken.repayBorrow(amount);
+        address underlying = cToken.underlying();
+        uint256 liveDebt =
+            CTokenInterface(target).borrowBalanceCurrent(address(this));
+        if (liveDebt == 0) {
+            SafeTransferLib.safeApprove(underlying, target, 0);
+            return;
+        }
+        uint256 repayAmount = amount > liveDebt ? liveDebt : amount;
+        SafeTransferLib.safeApprove(underlying, target, 0);
+        SafeTransferLib.safeApprove(underlying, target, repayAmount);
+        uint256 result = cToken.repayBorrow(repayAmount);
         if (result != 0) {
             revert CompoundActionFailed("repayBorrow", result);
         }
-        if (amount == type(uint256).max) {
-            SafeTransferLib.safeApprove(cToken.underlying(), target, 0);
-        }
+        SafeTransferLib.safeApprove(underlying, target, 0);
     }
 
     function repayFor(
@@ -110,15 +117,24 @@ contract CompoundMarketConnector is ILendingConnector {
         uint256 amount,
         bytes memory // extraData
     ) external override {
-        if (amount == 0) amount = type(uint256).max;
+        uint256 repayAmount = amount == 0 ? type(uint256).max : amount;
         CErc20Interface cToken = CErc20Interface(target);
-        SafeTransferLib.safeApprove(cToken.underlying(), target, amount);
-        uint256 result = cToken.repayBorrowBehalf(borrower, amount);
+        address underlying = cToken.underlying();
+        uint256 liveDebt =
+            CTokenInterface(target).borrowBalanceCurrent(borrower);
+        if (liveDebt == 0) {
+            SafeTransferLib.safeApprove(underlying, target, 0);
+            return;
+        }
+        if (repayAmount > liveDebt) {
+            repayAmount = liveDebt;
+        }
+        SafeTransferLib.safeApprove(underlying, target, 0);
+        SafeTransferLib.safeApprove(underlying, target, repayAmount);
+        uint256 result = cToken.repayBorrowBehalf(borrower, repayAmount);
         if (result != 0) {
             revert CompoundActionFailed("repayBorrowBehalf", result);
         }
-        if (amount == type(uint256).max) {
-            SafeTransferLib.safeApprove(cToken.underlying(), target, 0);
-        }
+        SafeTransferLib.safeApprove(underlying, target, 0);
     }
 }
