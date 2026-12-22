@@ -41,6 +41,12 @@ interface IOmnibridgeMediator {
 /// refuses to process a nested message while one is in flight. They are
 /// therefore a sound origin proof for the duration of a callback, and read
 /// back as zero at any other time.
+///
+/// On Ethereum, `ForeignAMB` also exposes permissionless
+/// `safeExecuteSignaturesWithGasLimit(bytes,bytes,uint32)`, so a caller may
+/// forward less than the nominal 2M `requestGasLimit` into
+/// `ForeignOmnibridge`. `messageId()` lets receivers bind failed deliveries to
+/// the exact AMB message for permissionless retry.
 interface IOmnibridgeAmb {
     /// @notice Address that sent the message on the origin chain.
     function messageSender() external view returns (address);

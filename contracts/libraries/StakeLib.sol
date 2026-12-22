@@ -144,22 +144,76 @@ contract StakeLib is IStakeLib {
         }
     }
 
-    /// @dev Forward emission APR: gauge `rewardRate` x (liquidity / in-range staked
-    /// liquidity), priced to token1, annualized. When not currently staked, the
-    /// share denominator includes our own liquidity (the dilution we'd add).
+    /// @dev Forward emission APR: gauge `rewardRate` x (liquidity / in-range
+    /// staked liquidity), priced to token1, annualized. When not currently
+    /// staked, the share denominator includes our own liquidity (the dilution
+    /// we'd add). Annualizes (and scales to bps when overflow-safe) before
+    /// dividing by `denom` and `1e18` so high-value/low-decimal token1 pools
+    /// (e.g. cbBTC, small USDC positions) and small liquidity shares do not
+    /// truncate to zero.
     function _emissionAprBps(Inputs memory p) private view returns (uint256) {
-        if (p.positionValueToken1 == 0) return 0;
-        uint256 rewardRate = ICLGauge(p.gauge).rewardRate(); // AERO wei/sec, gauge
+        if (
+            p.positionValueToken1 == 0 || p.liquidity == 0
+                || p.aeroPriceToken1 == 0
+        ) {
+            return 0;
+        }
+        uint256 rewardRate = ICLGauge(p.gauge).rewardRate(); // AERO wei/sec
+        if (rewardRate == 0) return 0;
         uint128 stakedL = ICLPool(p.pool).stakedLiquidity();
         uint256 denom =
             p.currentlyStaked ? stakedL : uint256(stakedL) + p.liquidity;
         if (denom == 0) return 0;
+
+        // Preferred path: apply SECONDS_PER_YEAR * BPS before dividing by denom
+        // and 1e18. Safe for all realistic and uint128 inputs (liquidity *
+        // SECONDS_PER_YEAR * BPS < 2**167).
+        uint256 liquidityAnnualBps =
+            uint256(p.liquidity) * (SECONDS_PER_YEAR * BPS);
+        if (_mulDivFits(rewardRate, liquidityAnnualBps, denom)) {
+            uint256 aeroAnnualBps =
+                Math.mulDiv(rewardRate, liquidityAnnualBps, denom);
+            if (_mulDivFits(aeroAnnualBps, p.aeroPriceToken1, 1e18)) {
+                return Math.mulDiv(aeroAnnualBps, p.aeroPriceToken1, 1e18)
+                    / p.positionValueToken1;
+            }
+        }
+
+        // Overflow fallback 1: annualize before dividing by denom/1e18, apply
+        // BPS after converting to token1.
+        uint256 liquidityAnnual = uint256(p.liquidity) * SECONDS_PER_YEAR;
+        if (_mulDivFits(rewardRate, liquidityAnnual, denom)) {
+            uint256 aeroPerYear =
+                Math.mulDiv(rewardRate, liquidityAnnual, denom);
+            if (_mulDivFits(aeroPerYear, p.aeroPriceToken1, 1e18)) {
+                uint256 incomeToken1PerYear =
+                    Math.mulDiv(aeroPerYear, p.aeroPriceToken1, 1e18);
+                return Math.mulDiv(
+                    incomeToken1PerYear, BPS, p.positionValueToken1
+                );
+            }
+        }
+
+        // Overflow fallback 2: only reached when annualized AERO or token1
+        // income itself exceeds uint256 (>= ~3.67e69/sec), so per-second
+        // division loses negligible precision.
         uint256 aeroPerSec = Math.mulDiv(rewardRate, p.liquidity, denom);
         uint256 incomeToken1PerSec =
             Math.mulDiv(aeroPerSec, p.aeroPriceToken1, 1e18);
         return Math.mulDiv(
-            incomeToken1PerSec * SECONDS_PER_YEAR, BPS, p.positionValueToken1
+            incomeToken1PerSec, SECONDS_PER_YEAR * BPS, p.positionValueToken1
         );
+    }
+
+    /// @dev Conservative overflow check: returns true only when
+    /// `floor(a * b / d) <= type(uint256).max` (requires `d > 0`).
+    function _mulDivFits(
+        uint256 a,
+        uint256 b,
+        uint256 d
+    ) private pure returns (bool) {
+        if (a == 0 || b == 0 || d >= b) return true;
+        return a <= Math.mulDiv(type(uint256).max, d, b);
     }
 
     function _twapTick(
