@@ -34,6 +34,7 @@ import {
 
 /// @notice V4 slot-4 execution for the factory-derived AVR pools on Elysium.
 contract AvrUniswapV4Adapter is UniswapV4ArcAdapter, AvrPoolIdentity {
+    address public immutable legacyRouter;
     address public immutable universalRouter;
     IStateView public immutable stateView;
 
@@ -41,6 +42,7 @@ contract AvrUniswapV4Adapter is UniswapV4ArcAdapter, AvrPoolIdentity {
         address admin_,
         address allowlist_,
         address universalRouter_,
+        address legacyRouter_,
         IStateView stateView_,
         IAvrHookFactory factory_,
         IAvrLens lens_,
@@ -51,11 +53,15 @@ contract AvrUniswapV4Adapter is UniswapV4ArcAdapter, AvrPoolIdentity {
     {
         if (
             IImmutableState(universalRouter_).poolManager() != avrPoolManager
+                || (legacyRouter_ != address(0)
+                    && IImmutableState(legacyRouter_).poolManager()
+                        != avrPoolManager)
                 || stateView_.poolManager() != avrPoolManager
         ) {
             revert InvalidAvrDeployment();
         }
         universalRouter = universalRouter_;
+        legacyRouter = legacyRouter_;
         stateView = stateView_;
     }
 
@@ -75,12 +81,17 @@ contract AvrUniswapV4Adapter is UniswapV4ArcAdapter, AvrPoolIdentity {
             step.tokenIn, msg.sender, PERMIT2
         );
         if (!fixedAllowance) _adapterApprove(step.tokenIn, PERMIT2, amountIn);
-        _permit(step.tokenIn, uint160(amountIn), uint48(block.timestamp));
+        _permit(
+            step.router,
+            step.tokenIn,
+            uint160(amountIn),
+            uint48(block.timestamp)
+        );
 
         bytes[] memory inputs = new bytes[](1);
         inputs[0] = _buildV4Input(step, key, amountIn);
         _adapterCall(
-            universalRouter,
+            step.router,
             0,
             abi.encodeCall(
                 IUniversalRouter.execute,
@@ -88,12 +99,13 @@ contract AvrUniswapV4Adapter is UniswapV4ArcAdapter, AvrPoolIdentity {
             )
         );
 
-        _permit(step.tokenIn, 0, 0);
+        _permit(step.router, step.tokenIn, 0, 0);
         if (!fixedAllowance) _adapterApprove(step.tokenIn, PERMIT2, 0);
         return 0;
     }
 
     function _permit(
+        address router,
         address token,
         uint160 amount,
         uint48 expiration
@@ -102,8 +114,7 @@ contract AvrUniswapV4Adapter is UniswapV4ArcAdapter, AvrPoolIdentity {
             PERMIT2,
             0,
             abi.encodeCall(
-                IAllowanceTransfer.approve,
-                (token, universalRouter, amount, expiration)
+                IAllowanceTransfer.approve, (token, router, amount, expiration)
             )
         );
     }
@@ -115,7 +126,12 @@ contract AvrUniswapV4Adapter is UniswapV4ArcAdapter, AvrPoolIdentity {
         uint24 quotedFee
     ) private view {
         allowlist.requireAllowedFactory(address(avrFactory));
-        if (step.router != universalRouter || amountIn > type(uint128).max) {
+        if (
+            (step.router != universalRouter
+                    && (legacyRouter == address(0)
+                        || step.router != legacyRouter))
+                || amountIn > type(uint128).max
+        ) {
             revert InvalidAvrPool();
         }
         address token0 = Currency.unwrap(key.currency0);

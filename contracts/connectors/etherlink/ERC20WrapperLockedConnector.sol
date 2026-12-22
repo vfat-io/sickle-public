@@ -42,18 +42,22 @@ interface IERC20WrapperLocked {
 /// their underlying token.
 /// @dev Modelled as a claim, not a withdraw: the locked wrapper accrues in the
 /// Sickle from the upstream Merkl reward claim (it cannot be transferred or
-/// swept while locked), and `claim` here redeems every lock the Sickle holds
-/// into the underlying so the FarmStrategy harvest flow can charge fees on the
+/// swept while locked), and `claim` here redeems locks the Sickle holds into
+/// the underlying so the FarmStrategy harvest flow can charge fees on the
 /// transferrable underlying and sweep it to the user. The wrapper itself is the
 /// farm's `stakingContract`.
 ///
-/// `claim` takes no `extraData` and applies no vesting filter. It redeems all
-/// locks with `allowRemainderLoss = true`: a partially-vested lock is redeemed
-/// at its current vested share and the unvested remainder is forfeited per the
-/// wrapper's lock schedule. Vesting only ever increases with time, so a caller
-/// that wants the full amount simply waits and does not call; a caller that
-/// accepts an early-exit haircut calls now. The choice is the caller's to make
-/// off-chain — the connector does not second-guess it.
+/// `claim` supports two modes controlled by `extraData`:
+/// - Empty `extraData` (default for strategies and keepers): redeems only
+///   fully matured locks (`accountAmount > 0 && remainderAmount == 0`) with
+///   `allowRemainderLoss = false`. Unvested or partially vested locks —
+///   including overlapping epochs or locks injected permissionlessly via Merkl
+///   `claim` — are left untouched with zero forfeiture.
+/// - Non-empty `extraData`: ABI-decodes `(uint256[] lockTimestamps, bool
+///   allowRemainderLoss)` and redeems only those explicitly pinned timestamps
+///   with the caller's chosen `allowRemainderLoss` flag. This preserves
+///   voluntary early-exit haircuts without exposing unpinned fresh locks to
+///   forfeiture and enables pagination across many lock timestamps.
 ///
 /// `deposit`/`withdraw` are unsupported: the wrapper only arrives via the
 /// reward distribution and only leaves as the underlying.
@@ -80,27 +84,65 @@ contract ERC20WrapperLockedConnector is IFarmConnector {
         revert NotSupported();
     }
 
-    /// @notice Redeems every lock the Sickle holds in the wrapper into the
+    /// @notice Redeems the Sickle's locked wrapper positions into the
     /// underlying token. The underlying stays in the Sickle for the harvest fee
-    /// and sweep steps that follow in the FarmStrategy multicall. Unvested
-    /// portions are forfeited per the wrapper's lock schedule.
+    /// and sweep steps that follow in the FarmStrategy multicall.
+    /// @dev When `extraData` is empty, only fully matured locks
+    /// (`accountAmount > 0 && remainderAmount == 0`) are redeemed, with
+    /// `allowRemainderLoss = false`, returning early if none qualify. When
+    /// `extraData` is non-empty, it must ABI-encode
+    /// `(uint256[] lockTimestamps, bool allowRemainderLoss)`; empty arrays
+    /// return early without calling the wrapper.
     /// @param farm `farm.stakingContract` is the `ERC20WrapperLocked` wrapper.
+    /// @param extraData Empty for matured-only default redemption, or
+    /// `abi.encode(lockTimestamps, allowRemainderLoss)` for explicit timestamp
+    /// selection / pagination / voluntary early exit.
     function claim(
         Farm calldata farm,
-        bytes memory // extraData
+        bytes memory extraData
     ) external override {
         IERC20WrapperLocked wrapper = IERC20WrapperLocked(farm.stakingContract);
 
         // Connectors run via delegatecall, so `address(this)` is the Sickle:
         // the lock owner and the destination for the redeemed underlying.
-        uint256[] memory lockTimestamps =
-            wrapper.getLockedAmountsLockTimestamps(address(this));
-
-        if (lockTimestamps.length == 0) {
+        if (extraData.length > 0) {
+            (uint256[] memory selectedTimestamps, bool allowRemainderLoss) =
+                abi.decode(extraData, (uint256[], bool));
+            if (selectedTimestamps.length == 0) {
+                return;
+            }
+            wrapper.withdrawToByLockTimestamps(
+                address(this), selectedTimestamps, allowRemainderLoss
+            );
             return;
         }
 
-        wrapper.withdrawToByLockTimestamps(address(this), lockTimestamps, true);
+        uint256[] memory lockTimestamps =
+            wrapper.getLockedAmountsLockTimestamps(address(this));
+        uint256[] memory matured = new uint256[](lockTimestamps.length);
+        uint256 maturedCount;
+
+        for (uint256 i; i < lockTimestamps.length; i++) {
+            uint256 ts = lockTimestamps[i];
+            (uint256 accountAmount, uint256 remainderAmount) =
+                wrapper.getWithdrawAmountsByLockTimestamp(address(this), ts);
+            if (accountAmount > 0 && remainderAmount == 0) {
+                matured[maturedCount] = ts;
+                maturedCount++;
+            }
+        }
+
+        if (maturedCount == 0) {
+            return;
+        }
+
+        if (maturedCount < matured.length) {
+            assembly ("memory-safe") {
+                mstore(matured, maturedCount)
+            }
+        }
+
+        wrapper.withdrawToByLockTimestamps(address(this), matured, false);
     }
 
     /// @notice The Sickle's locked wrapper balance.
@@ -112,8 +154,12 @@ contract ERC20WrapperLockedConnector is IFarmConnector {
         return IERC20(farm.stakingContract).balanceOf(user);
     }
 
-    /// @notice Currently redeemable underlying summed across all of the
-    /// Sickle's locks, reported as the first reward token amount.
+    /// @notice Currently redeemable (`accountAmount`) underlying summed across
+    /// all of the Sickle's locks, reported as the first reward token amount.
+    /// @dev Includes both fully matured locks (claimed by default with empty
+    /// `extraData`) and partially vested locks (only redeemable by explicitly
+    /// pinning their timestamps in `extraData` with
+    /// `allowRemainderLoss = true`, forfeiting `remainderAmount`).
     /// @inheritdoc IFarmConnector
     function earned(
         Farm calldata farm,

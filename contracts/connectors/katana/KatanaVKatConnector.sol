@@ -2,9 +2,15 @@
 pragma solidity ^0.8.0;
 
 import {
+    IERC20
+} from "lib/openzeppelin-contracts/contracts/interfaces/IERC20.sol";
+import {
     IERC721
 } from "lib/openzeppelin-contracts/contracts/interfaces/IERC721.sol";
 import { IFarmConnector, Farm } from "contracts/interfaces/IFarmConnector.sol";
+import {
+    IKatanaVKatConnector
+} from "contracts/interfaces/IKatanaVKatConnector.sol";
 import {
     IKatanaAvKatVault
 } from "contracts/interfaces/external/katana/IKatanaAvKatVault.sol";
@@ -25,24 +31,29 @@ import {
 /// @title KatanaVKatConnector
 /// @notice Connector for Sickle-owned Katana vKAT lock NFTs.
 /// @dev The connector is registered against the vKAT lock NFT address only.
-/// `claim()` can optionally claim dashboard campaign payouts first, then
+/// `convert()` can optionally claim dashboard campaign payouts first, then
 /// converts explicit or newly-claimed vKAT token IDs into transferable avKAT
-/// shares held by the Sickle, so FarmStrategy.simpleHarvest can sweep avKAT to
-/// the Sickle owner. `withdraw()` routes VotingEscrow exit actions while
-/// keeping ownership-sensitive calls in the Sickle context.
-contract KatanaVKatConnector is IFarmConnector {
+/// shares held by the Sickle and returns the exact minted share delta.
+/// `IFarmConnector.claim()` reverts with `UseKatanaVKatStrategy()` so
+/// `FarmStrategy` and other whole-balance harvest strategies cannot tax or
+/// sweep pre-existing avKAT vault principal sitting in the same Sickle.
+/// `withdraw()` routes VotingEscrow exit actions while keeping
+/// ownership-sensitive calls in the Sickle context.
+contract KatanaVKatConnector is IFarmConnector, IKatanaVKatConnector {
+    error ExistingBalanceConsumed(address token);
     error InvalidCampaignClaimData();
     error InvalidConvertData();
     error InvalidFarm();
     error InvalidTokenIds();
     error InvalidExitAction();
     error NotSupported();
+    error UseKatanaVKatStrategy();
     error ZeroAddress();
 
-    IKatanaVotingEscrow public immutable votingEscrow;
-    IKatanaAvKatVault public immutable avKatVault;
-    IKatanaCampaignPayout public immutable campaignPayout;
-    IERC721 public immutable vKatLockNft;
+    IKatanaVotingEscrow public immutable override votingEscrow;
+    IKatanaAvKatVault public immutable override avKatVault;
+    IKatanaCampaignPayout public immutable override campaignPayout;
+    IERC721 public immutable override vKatLockNft;
 
     constructor(
         IKatanaVotingEscrow votingEscrow_,
@@ -95,14 +106,28 @@ contract KatanaVKatConnector is IFarmConnector {
         }
     }
 
-    /// @notice Optionally claims campaign vKAT, then converts Sickle-owned vKAT
-    /// lock NFTs into avKAT.
-    /// @dev FarmStrategy.simpleHarvest should include avKAT as rewardTokens so
-    /// the resulting ERC20 shares are fee-processed and swept to the user.
+    /// @notice Disabled so whole-balance harvest strategies cannot tax or sweep
+    /// pre-existing avKAT principal held by the Sickle.
+    /// @dev Use `KatanaVKatStrategy.harvest`, which calls `convert()` and
+    /// charges fees and transfers only on the newly minted avKAT delta.
     function claim(
+        Farm calldata,
+        bytes memory
+    ) external pure override {
+        revert UseKatanaVKatStrategy();
+    }
+
+    /// @notice Optionally claims campaign vKAT, then converts Sickle-owned vKAT
+    /// lock NFTs into avKAT shares minted to the Sickle.
+    /// @dev Must be invoked through `KatanaVKatStrategy.harvest` so fees and
+    /// owner transfers apply strictly to the returned avKAT balance delta and
+    /// never touch pre-existing avKAT vault principal.
+    /// @return sharesMinted Actual avKAT balance increase observed on the
+    /// executing Sickle.
+    function convert(
         Farm calldata farm,
         bytes memory extraData
-    ) external override {
+    ) external override returns (uint256 sharesMinted) {
         _validateFarm(farm);
 
         KatanaVKatConvertExtraData memory convertData =
@@ -112,6 +137,9 @@ contract KatanaVKatConnector is IFarmConnector {
         if (hasCampaignClaim && convertData.tokenIds.length > 0) {
             revert InvalidConvertData();
         }
+
+        uint256 avKatBefore =
+            IERC20(address(avKatVault)).balanceOf(address(this));
 
         uint256 ownedBeforeClaim;
         if (hasCampaignClaim && convertData.tokenIds.length == 0) {
@@ -129,6 +157,13 @@ contract KatanaVKatConnector is IFarmConnector {
         } else {
             revert InvalidTokenIds();
         }
+
+        uint256 avKatAfter =
+            IERC20(address(avKatVault)).balanceOf(address(this));
+        if (avKatAfter < avKatBefore) {
+            revert ExistingBalanceConsumed(address(avKatVault));
+        }
+        sharesMinted = avKatAfter - avKatBefore;
     }
 
     function _claimCampaign(

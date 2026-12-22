@@ -34,6 +34,7 @@ import {
 /// `SwapRouter` without an intermediate sweep.
 contract UniswapV4Adapter is DexAdapterBase {
     error PartialFill();
+    error AmountInTooLarge();
 
     uint8 internal constant V4_SWAP = 0x10;
 
@@ -45,7 +46,7 @@ contract UniswapV4Adapter is DexAdapterBase {
         address allowlist_
     ) DexAdapterBase(admin_, allowlist_) { }
 
-    function version() external pure override returns (uint16) {
+    function version() external pure virtual override returns (uint16) {
         return 1;
     }
 
@@ -53,11 +54,7 @@ contract UniswapV4Adapter is DexAdapterBase {
         SwapStep calldata step,
         uint256 amountIn
     ) internal override returns (uint256) {
-        PoolKey memory poolKey = abi.decode(step.dexData, (PoolKey));
-        if (poolKey.hooks != IHooks(address(0))) {
-            allowlist.requireAllowedHook(address(poolKey.hooks));
-        }
-
+        bytes memory input = _buildV4Input(step, amountIn);
         bool hasFixedPermit2Allowance;
         if (step.tokenIn != address(0)) {
             hasFixedPermit2Allowance = Permit2AllowanceLib.hasFixedAllowance(
@@ -83,7 +80,6 @@ contract UniswapV4Adapter is DexAdapterBase {
         }
 
         {
-            bytes memory input = _buildV4Input(step, poolKey, amountIn);
             bytes[] memory inputs = new bytes[](1);
             inputs[0] = input;
 
@@ -118,44 +114,56 @@ contract UniswapV4Adapter is DexAdapterBase {
         return 0;
     }
 
+    function _requireAllowedHook(
+        PoolKey memory poolKey
+    ) internal view virtual {
+        allowlist.requireAllowedHook(address(poolKey.hooks));
+    }
+
     function _buildV4Input(
         SwapStep calldata step,
-        PoolKey memory poolKey,
         uint256 amountIn
-    ) internal view virtual returns (bytes memory) {
-        (address currency0, address currency1) = step.tokenIn < step.tokenOut
-            ? (step.tokenIn, step.tokenOut)
-            : (step.tokenOut, step.tokenIn);
-
-        bool zeroForOne = step.tokenIn == currency0;
+    ) internal view returns (bytes memory) {
+        PoolKey memory poolKey = abi.decode(step.dexData, (PoolKey));
+        if (amountIn > type(uint128).max) revert AmountInTooLarge();
+        // Authorize the exact key we execute, independent of dexData
+        // currencies.
+        bool forward = step.tokenIn < step.tokenOut;
+        poolKey.currency0 =
+            Currency.wrap(forward ? step.tokenIn : step.tokenOut);
+        poolKey.currency1 =
+            Currency.wrap(forward ? step.tokenOut : step.tokenIn);
+        if (poolKey.hooks != IHooks(address(0))) {
+            _requireAllowedHook(poolKey);
+        }
 
         bytes memory actions = abi.encodePacked(
             uint8(Actions.SWAP_EXACT_IN_SINGLE),
             uint8(Actions.SETTLE_ALL),
             uint8(Actions.TAKE_ALL)
         );
-
         bytes[] memory params = new bytes[](3);
-
-        IV4Router.ExactInputSingleParams memory swapParams =
-            IV4Router.ExactInputSingleParams({
-                poolKey: PoolKey({
-                    currency0: Currency.wrap(currency0),
-                    currency1: Currency.wrap(currency1),
-                    fee: poolKey.fee,
-                    hooks: poolKey.hooks,
-                    tickSpacing: poolKey.tickSpacing
-                }),
-                zeroForOne: zeroForOne,
-                // forge-lint: disable-next-line(unsafe-typecast)
-                amountIn: uint128(amountIn),
-                amountOutMinimum: 0,
-                hookData: new bytes(0)
-            });
-        params[0] = abi.encode(swapParams);
+        params[0] = _encodeSwap(step, poolKey, uint128(amountIn));
         params[1] = abi.encode(step.tokenIn, amountIn);
         params[2] = abi.encode(step.tokenOut, 0);
-
         return abi.encode(actions, params);
+    }
+
+    /// @dev Original Universal Router ABI, with hookData after
+    /// amountOutMinimum.
+    function _encodeSwap(
+        SwapStep calldata step,
+        PoolKey memory poolKey,
+        uint128 amountIn
+    ) internal view virtual returns (bytes memory) {
+        return abi.encode(
+            IV4Router.ExactInputSingleParams({
+                poolKey: poolKey,
+                zeroForOne: step.tokenIn == Currency.unwrap(poolKey.currency0),
+                amountIn: amountIn,
+                amountOutMinimum: 0,
+                hookData: ""
+            })
+        );
     }
 }
