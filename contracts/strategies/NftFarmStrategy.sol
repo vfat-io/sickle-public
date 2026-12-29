@@ -718,7 +718,7 @@ contract NftFarmStrategy is StrategyModule, INftDeposit, NftFarmStrategyEvents {
         NftRebalance calldata params,
         address[] calldata sweepTokens,
         RebalancePriceBounds memory bounds
-    ) private {
+    ) internal virtual {
         NftKey memory key = NftKey({
             sickle: sickle,
             nftManager: params.position.nft,
@@ -901,7 +901,7 @@ contract NftFarmStrategy is StrategyModule, INftDeposit, NftFarmStrategyEvents {
         NftRebalance calldata params,
         address[] calldata sweepTokens,
         bytes4 harvestFee
-    ) private returns (uint256 newTokenId) {
+    ) internal virtual returns (uint256 newTokenId) {
         _harvest(sickle, params.position, params.harvest, harvestFee);
 
         _withdraw(

@@ -2,6 +2,7 @@
 pragma solidity ^0.8.17;
 
 import { SafeTransferLib } from "solmate/utils/SafeTransferLib.sol";
+import { BridgeDepositGuard } from "./BridgeDepositGuard.sol";
 import { WormholeAdapterBase } from "./WormholeAdapterBase.sol";
 import {
     BridgeDepositStrategy
@@ -15,7 +16,10 @@ import {
 /// verification, Token Bridge replay protection, balance-before/after
 /// isolation, and the downstream EIP-712 signature check in
 /// BridgeDepositStrategy.
-contract WormholeDepositAdapter is WormholeAdapterBase {
+/// @dev The caller picks the gas. A redemption whose deposit runs out of gas
+/// reverts `ComposeOutOfGas()`, so the VAA stays redeemable; see
+/// `BridgeDepositGuard`.
+contract WormholeDepositAdapter is WormholeAdapterBase, BridgeDepositGuard {
     BridgeDepositStrategy public immutable strategy;
 
     constructor(
@@ -38,36 +42,26 @@ contract WormholeDepositAdapter is WormholeAdapterBase {
             _redeemTransfer(encodedVAA);
 
         // `_redeemTransfer` already returns the decoded application payload.
-        (
-            address sickleOwner,
-            BridgeDepositStrategy.DepositParams memory params,
-            bytes32 intentId,
-            uint256 deadline,
-            bytes memory signature
-        ) = abi.decode(
-            transferMsg,
-            (
-                address,
-                BridgeDepositStrategy.DepositParams,
-                bytes32,
-                uint256,
-                bytes
-            )
-        );
+        GuardedDeposit memory d;
+        (d.sickleOwner, d.params, d.intentId, d.deadline, d.signature) =
+            abi.decode(
+                transferMsg,
+                (
+                    address,
+                    BridgeDepositStrategy.DepositParams,
+                    bytes32,
+                    uint256,
+                    bytes
+                )
+            );
 
         if (msg.value > 0) {
-            SafeTransferLib.safeTransferETH(sickleOwner, msg.value);
+            SafeTransferLib.safeTransferETH(d.sickleOwner, msg.value);
         }
 
+        d.token = localToken;
+        d.amount = received;
         SafeTransferLib.safeTransfer(localToken, address(strategy), received);
-        strategy.executeDeposit(
-            localToken,
-            received,
-            sickleOwner,
-            params,
-            intentId,
-            deadline,
-            signature
-        );
+        _executeDepositGuarded(strategy, d);
     }
 }

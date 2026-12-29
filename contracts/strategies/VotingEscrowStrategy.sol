@@ -114,6 +114,16 @@ contract VotingEscrowStrategy is StrategyModule, IVotingEscrowAutomation {
         VotingEscrowLockSettings settings;
     }
 
+    /// @dev What the Sickle held before a call, which the call leaves alone:
+    /// each swap's input, fee token and sweep token in the order given, and
+    /// its native ETH.
+    struct Prior {
+        uint256[] swaps;
+        uint256[] fees;
+        uint256[] sweeps;
+        uint256 native;
+    }
+
     event SickleDepositedVotingEscrow(
         Sickle indexed sickle, address indexed votingEscrow, uint256[] tokenIds
     );
@@ -413,17 +423,9 @@ contract VotingEscrowStrategy is StrategyModule, IVotingEscrowAutomation {
         Sickle sickle = getSickle(msg.sender);
         IVotingEscrowConnector connector = _connector(farm);
         address token = connector.stakeToken(farm);
-        uint256 swapCount = params.swaps.length;
-        uint256[] memory prior = new uint256[](swapCount + sweepTokens.length);
-        for (uint256 i; i < swapCount; ++i) {
-            prior[i] = _balanceOf(sickle, params.swaps[i].tokenIn);
-        }
-        for (uint256 i; i < sweepTokens.length; ++i) {
-            prior[swapCount + i] =
-                _balanceOf(sickle, _sweepToken(sweepTokens[i]));
-        }
+        Prior memory prior =
+            _prior(sickle, params.swaps, new address[](0), sweepTokens);
         uint256 retained = _balanceOf(sickle, token);
-        uint256 native = address(sickle).balance;
 
         _sickleCall(
             sickle,
@@ -434,37 +436,17 @@ contract VotingEscrowStrategy is StrategyModule, IVotingEscrowAutomation {
                     params.tokensIn,
                     params.amountsIn,
                     address(this),
-                    swapCount != 0
+                    params.swaps.length != 0
                         ? VotingEscrowStrategyFees.Deposit
                         : bytes4(0)
                 )
             ),
             msg.value
         );
-        for (uint256 i; i < swapCount; ++i) {
-            SwapParams memory swap = params.swaps[i];
-            uint256 available = _balanceOf(sickle, swap.tokenIn) - prior[i];
-            if (swap.amountIn == 0) swap.amountIn = available;
-            if (swap.amountIn == 0 || swap.amountIn > available) {
-                revert PriorBalanceSpent(swap.tokenIn);
-            }
-            _sickleCall(
-                sickle,
-                address(swapLib),
-                abi.encodeCall(ISwapLib.swap, (swap)),
-                0
-            );
-        }
+        _swapAdded(sickle, params.swaps, prior);
         uint256 added = _balanceOf(sickle, token) - retained;
-        _sickleCall(
-            sickle,
-            address(connector),
-            abi.encodeCall(
-                IVotingEscrowConnector.stake, (farm, params.tokenId, retained)
-            ),
-            0
-        );
-        _sweepAdded(sickle, sweepTokens, prior, swapCount, native);
+        _stake(sickle, farm, connector, params.tokenId, retained);
+        _sweepAdded(sickle, sweepTokens, prior);
 
         emit SickleIncreasedVotingEscrowStake(
             sickle, farm.stakingContract, params.tokenId, added
@@ -933,6 +915,8 @@ contract VotingEscrowStrategy is StrategyModule, IVotingEscrowAutomation {
 
     /* Private: execution */
 
+    /// @dev Claim, swaps, fees on `tokensOut`, sweep. Only what the claim and
+    /// the swaps added is swapped, charged and swept.
     function _harvest(
         Sickle sickle,
         Farm calldata farm,
@@ -942,33 +926,19 @@ contract VotingEscrowStrategy is StrategyModule, IVotingEscrowAutomation {
         address[] calldata sweepTokens,
         bytes4 fee
     ) private {
-        address[] memory targets = new address[](4);
-        bytes[] memory data = new bytes[](4);
-
-        targets[0] = address(connector);
-        data[0] = abi.encodeCall(
-            IVotingEscrowConnector.claimRewards, (farm, params.extraData)
-        );
-
-        targets[1] = address(swapLib);
-        data[1] = abi.encodeCall(ISwapLib.swapMultiple, (params.swaps));
-
-        targets[2] = address(feesLib);
-        data[2] = abi.encodeCall(
-            IFeesLib.chargeFees, (address(this), fee, params.tokensOut)
-        );
-
-        targets[3] = address(transferLib);
-        data[3] =
-            abi.encodeCall(ITransferLib.transferTokensToUser, (sweepTokens));
-
-        sickle.multicall(targets, data);
+        Prior memory prior =
+            _prior(sickle, params.swaps, params.tokensOut, sweepTokens);
+        _claim(sickle, farm, connector, params.extraData, sweepTokens);
+        _swapAdded(sickle, params.swaps, prior);
+        _chargeAdded(sickle, params.tokensOut, prior, fee);
+        _sweepAdded(sickle, sweepTokens, prior);
 
         emit SickleHarvestedVotingEscrow(sickle, farm.stakingContract, tokenIds);
     }
 
-    /// @dev Claim, fees, swaps into the escrow token, stake of what the
-    /// Sickle did not hold before into `params.target`, sweep.
+    /// @dev Claim, fees on `rewardTokens`, swaps into the escrow token, stake
+    /// into `params.target`, sweep. Only what the claim and the swaps added is
+    /// charged, swapped, staked and swept.
     function _compound(
         Sickle sickle,
         Farm calldata farm,
@@ -979,38 +949,55 @@ contract VotingEscrowStrategy is StrategyModule, IVotingEscrowAutomation {
         bytes4 fee
     ) private {
         _requireTarget(sickle, farm, connector, params.target);
-        uint256 retained =
-            IERC20(connector.stakeToken(farm)).balanceOf(address(sickle));
-
-        address[] memory targets = new address[](5);
-        bytes[] memory data = new bytes[](5);
-
-        targets[0] = address(connector);
-        data[0] = abi.encodeCall(
-            IVotingEscrowConnector.claimRewards, (farm, params.claimExtraData)
-        );
-
-        targets[1] = address(feesLib);
-        data[1] = abi.encodeCall(
-            IFeesLib.chargeFees, (address(this), fee, params.rewardTokens)
-        );
-
-        targets[2] = address(swapLib);
-        data[2] = abi.encodeCall(ISwapLib.swapMultiple, (params.swaps));
-
-        targets[3] = address(connector);
-        data[3] = abi.encodeCall(
-            IVotingEscrowConnector.stake, (farm, params.target, retained)
-        );
-
-        targets[4] = address(transferLib);
-        data[4] =
-            abi.encodeCall(ITransferLib.transferTokensToUser, (sweepTokens));
-
-        sickle.multicall(targets, data);
+        Prior memory prior =
+            _prior(sickle, params.swaps, params.rewardTokens, sweepTokens);
+        uint256 retained = _balanceOf(sickle, connector.stakeToken(farm));
+        _claim(sickle, farm, connector, params.claimExtraData, sweepTokens);
+        _chargeAdded(sickle, params.rewardTokens, prior, fee);
+        _swapAdded(sickle, params.swaps, prior);
+        _stake(sickle, farm, connector, params.target, retained);
+        _sweepAdded(sickle, sweepTokens, prior);
 
         emit SickleCompoundedVotingEscrow(
             sickle, farm.stakingContract, params.target, tokenIds
+        );
+    }
+
+    /// @dev A claim must name the tokens it pays out: with none, the rewards
+    /// would stay on the Sickle, where later calls leave them alone.
+    function _claim(
+        Sickle sickle,
+        Farm calldata farm,
+        IVotingEscrowConnector connector,
+        bytes calldata extraData,
+        address[] calldata sweepTokens
+    ) private {
+        _sickleCall(
+            sickle,
+            address(connector),
+            abi.encodeCall(
+                IVotingEscrowConnector.claimRewards, (farm, extraData)
+            ),
+            0
+        );
+        if (sweepTokens.length == 0) revert ITransferLib.TokenOutRequired();
+    }
+
+    /// @dev Stakes the Sickle's escrow token above `retained`.
+    function _stake(
+        Sickle sickle,
+        Farm calldata farm,
+        IVotingEscrowConnector connector,
+        uint256 tokenId,
+        uint256 retained
+    ) private {
+        _sickleCall(
+            sickle,
+            address(connector),
+            abi.encodeCall(
+                IVotingEscrowConnector.stake, (farm, tokenId, retained)
+            ),
+            0
         );
     }
 
@@ -1046,26 +1033,115 @@ contract VotingEscrowStrategy is StrategyModule, IVotingEscrowAutomation {
         emit SickleClaimedRemote(sickle, farm.stakingContract);
     }
 
-    /// @dev Returns to the owner what the call added to each sweep token,
-    /// against the balances in `prior` from `offset` and the Sickle's ETH
-    /// `native`, both read before the call.
+    /// @dev Reads what the Sickle holds of every token a call may touch.
+    function _prior(
+        Sickle sickle,
+        SwapParams[] calldata swaps,
+        address[] memory feeTokens,
+        address[] memory sweepTokens
+    ) private view returns (Prior memory prior) {
+        prior.native = address(sickle).balance;
+        prior.swaps = new uint256[](swaps.length);
+        for (uint256 i; i < swaps.length; ++i) {
+            prior.swaps[i] = _balanceOf(sickle, swaps[i].tokenIn);
+        }
+        prior.fees = _balancesOf(sickle, feeTokens);
+        prior.sweeps = _balancesOf(sickle, sweepTokens);
+    }
+
+    /// @dev Runs the swaps in order. Each spends only what the call brought in
+    /// or an earlier swap produced: an amount of zero means all of it, and
+    /// more is refused.
+    function _swapAdded(
+        Sickle sickle,
+        SwapParams[] calldata swaps,
+        Prior memory prior
+    ) private {
+        for (uint256 i; i < swaps.length; ++i) {
+            SwapParams memory swap = swaps[i];
+            uint256 available =
+                _added(_balanceOf(sickle, swap.tokenIn), prior.swaps[i]);
+            if (swap.amountIn == 0) swap.amountIn = available;
+            if (swap.amountIn == 0 || swap.amountIn > available) {
+                revert PriorBalanceSpent(swap.tokenIn);
+            }
+            _sickleCall(
+                sickle,
+                address(swapLib),
+                abi.encodeCall(ISwapLib.swap, (swap)),
+                0
+            );
+        }
+    }
+
+    /// @dev Charges `fee` on what the call added to each token. For a native
+    /// sentinel that is the added WETH, paid in WETH, and the added raw ETH.
+    function _chargeAdded(
+        Sickle sickle,
+        address[] calldata tokens,
+        Prior memory prior,
+        bytes4 fee
+    ) private {
+        for (uint256 i; i < tokens.length; ++i) {
+            address token = _sweepToken(tokens[i]);
+            _charge(
+                sickle,
+                token,
+                _added(_balanceOf(sickle, token), prior.fees[i]),
+                fee
+            );
+            if (token != tokens[i]) {
+                _charge(
+                    sickle,
+                    NATIVE,
+                    _added(address(sickle).balance, prior.native),
+                    fee
+                );
+            }
+        }
+    }
+
+    /// @dev Skips an empty basis: FeesLib reads zero as the whole balance.
+    function _charge(
+        Sickle sickle,
+        address token,
+        uint256 basis,
+        bytes4 fee
+    ) private {
+        if (basis == 0) return;
+        _sickleCall(
+            sickle,
+            address(feesLib),
+            abi.encodeCall(
+                IFeesLib.chargeFee, (address(this), fee, token, basis)
+            ),
+            0
+        );
+    }
+
+    function _added(
+        uint256 balance,
+        uint256 before
+    ) private pure returns (uint256) {
+        return balance > before ? balance - before : 0;
+    }
+
+    /// @dev Returns to the owner what the call added to each sweep token.
     function _sweepAdded(
         Sickle sickle,
         address[] calldata sweepTokens,
-        uint256[] memory prior,
-        uint256 offset,
-        uint256 native
+        Prior memory prior
     ) private {
         for (uint256 i; i < sweepTokens.length; ++i) {
             address sweep = _sweepToken(sweepTokens[i]);
-            uint256 before = prior[offset + i];
+            uint256 before = prior.sweeps[i];
             uint256 balance = _balanceOf(sickle, sweep);
             bool isNative = sweep != sweepTokens[i];
-            if (isNative && address(sickle).balance > native) {
+            if (isNative && address(sickle).balance > prior.native) {
                 // Raw ETH the call left goes out with TransferLib's whole
                 // native sweep, which is exact only on a Sickle that held no
                 // ETH or WETH before.
-                if (native != 0 || before != 0) {
+                if (prior.native != 0 || before != 0) {
                     revert PriorBalanceSpent(sweepTokens[i]);
                 }
                 _sickleCall(
@@ -1101,6 +1177,17 @@ contract VotingEscrowStrategy is StrategyModule, IVotingEscrowAutomation {
     ) private view returns (uint256) {
         if (token == address(0)) return address(sickle).balance;
         return IERC20(token).balanceOf(address(sickle));
+    }
+
+    /// @dev The Sickle's balance of each token, WETH for a native sentinel.
+    function _balancesOf(
+        Sickle sickle,
+        address[] memory tokens
+    ) private view returns (uint256[] memory balances) {
+        balances = new uint256[](tokens.length);
+        for (uint256 i; i < tokens.length; ++i) {
+            balances[i] = _balanceOf(sickle, _sweepToken(tokens[i]));
+        }
     }
 
     /// @dev The token a sweep returns: WETH for either native sentinel, as

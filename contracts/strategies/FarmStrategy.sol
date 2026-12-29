@@ -19,6 +19,12 @@ import {
     legValue
 } from "contracts/structs/StrategyBatchStructs.sol";
 import { MsgValueModule } from "contracts/modules/MsgValueModule.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {
+    CurveLiquidityPool,
+    ICurveLiquidityResolver
+} from "contracts/interfaces/external/curve/ICurveMetaRegistry.sol";
+import { RemoveLiquidityParams } from "contracts/structs/LiquidityStructs.sol";
 import { IFarmConnector } from "contracts/interfaces/IFarmConnector.sol";
 import {
     Farm,
@@ -47,6 +53,12 @@ import {
 } from "contracts/structs/PositionSettingsStructs.sol";
 import { FarmStrategyEvents } from "contracts/events/FarmStrategyEvents.sol";
 
+/// @dev Implemented by the connectors of Curve pools whose LP token is a
+/// separate contract.
+interface ICurveResolverSource {
+    function resolver() external view returns (ICurveLiquidityResolver);
+}
+
 library FarmStrategyFees {
     bytes4 constant Deposit = bytes4(keccak256("FarmDepositFee"));
     bytes4 constant Harvest = bytes4(keccak256("FarmHarvestFee"));
@@ -70,6 +82,14 @@ contract FarmStrategy is
         IZapLib zapLib;
         IPositionSettingsLib positionSettingsLib;
     }
+
+    /// @notice An automated exit named liquidity other than the pool the
+    /// owner's settings consent to exit.
+    error WithdrawPositionMismatch();
+
+    /// @notice An automated compound would deposit into a farm or LP token
+    /// other than the position it claims from.
+    error DepositPositionMismatch();
 
     IZapLib public immutable zapLib;
     ISwapLib public immutable swapLib;
@@ -405,7 +425,11 @@ contract FarmStrategy is
 
     /**
      * @notice Compounds the position by claiming rewards and reinvesting them
-     * into the specified farm.
+     * into the same farm.
+     * @dev The owner consents per farm, so the rewards must return to the farm
+     * they were claimed from, as the LP token its settings name when they name
+     * a pool. The add-liquidity router stays keeper-supplied: settings of
+     * compound-only positions may name a swap router, or none.
      * @param params The parameters for the compound, including farm details and
      * reward tokens.
      * @param sweepTokens The list of tokens to be swept.
@@ -415,13 +439,17 @@ contract FarmStrategy is
         CompoundParams calldata params,
         address[] calldata sweepTokens
     ) external override onlyApproved(sickle) {
-        positionSettingsRegistry.validateCompoundFor(
-            PositionKey({
-                sickle: sickle,
-                stakingContract: params.claimFarm.stakingContract,
-                poolIndex: params.claimFarm.poolIndex
-            })
-        );
+        PositionKey memory key = _positionKey(sickle, params.claimFarm);
+        positionSettingsRegistry.validateCompoundFor(key);
+        if (
+            params.depositFarm.stakingContract
+                    != params.claimFarm.stakingContract
+                || params.depositFarm.poolIndex != params.claimFarm.poolIndex
+                || !_isSettingsLpToken(
+                    positionSettingsRegistry.getPositionSettings(key),
+                    params.zap.addLiquidityParams.lpToken
+                )
+        ) revert DepositPositionMismatch();
         _compound(sickle, params, sweepTokens, FarmStrategyFees.CompoundFor);
     }
 
@@ -437,6 +465,10 @@ contract FarmStrategy is
      * details.
      * @param withdrawSweepTokens The list of tokens to be swept from the
      * withdrawal.
+     * @dev The trigger is priced off the settings' pool, so only that pool's
+     * liquidity may be removed. An exit that empties the position turns
+     * auto-exit off: the consent was for this position, not for one the owner
+     * opens in the same farm later.
      */
     function exitFor(
         Sickle sickle,
@@ -446,13 +478,13 @@ contract FarmStrategy is
         WithdrawParams calldata withdrawParams,
         address[] calldata withdrawSweepTokens
     ) external override onlyApproved(sickle) {
-        positionSettingsRegistry.validateExitFor(
-            PositionKey({
-                sickle: sickle,
-                stakingContract: farm.stakingContract,
-                poolIndex: farm.poolIndex
-            })
-        );
+        PositionKey memory key = _positionKey(sickle, farm);
+        positionSettingsRegistry.validateExitFor(key);
+        if (!_isSettingsLiquidity(
+                positionSettingsRegistry.getPositionSettings(key),
+                withdrawParams.zap.removeLiquidityParams
+            )) revert WithdrawPositionMismatch();
+        bool staked = _farmBalance(sickle, farm) != 0;
         _exit(
             sickle,
             farm,
@@ -462,6 +494,103 @@ contract FarmStrategy is
             withdrawSweepTokens,
             FarmStrategyFees.HarvestFor
         );
+        // Farms that take no custody and report no balance leave the LP token
+        // in the Sickle, where it is the position.
+        uint256 remaining = staked
+            ? _farmBalance(sickle, farm)
+            : IERC20(withdrawParams.zap.removeLiquidityParams.lpToken)
+                .balanceOf(address(sickle));
+        if (remaining == 0) _disableAutoExit(sickle, farm, key);
+    }
+
+    /* Automation Private */
+
+    function _positionKey(
+        Sickle sickle,
+        Farm calldata farm
+    ) private pure returns (PositionKey memory) {
+        return PositionKey({
+            sickle: sickle,
+            stakingContract: farm.stakingContract,
+            poolIndex: farm.poolIndex
+        });
+    }
+
+    function _farmBalance(
+        Sickle sickle,
+        Farm calldata farm
+    ) private view returns (uint256) {
+        return IFarmConnector(
+                connectorRegistry.connectorOf(farm.stakingContract)
+            ).balanceOf(farm, address(sickle));
+    }
+
+    /// @dev Read again after the exit, whose payouts may call the owner.
+    /// Everything but the exit settings is kept.
+    function _disableAutoExit(
+        Sickle sickle,
+        Farm calldata farm,
+        PositionKey memory key
+    ) private {
+        PositionSettings memory settings =
+            positionSettingsRegistry.getPositionSettings(key);
+        if (!settings.autoExit) return;
+        settings.autoExit = false;
+        delete settings.exitConfig;
+        _setPositionSettings(sickle, farm, settings);
+    }
+
+    /// @dev Whether an exit removes the liquidity the settings name. Curve
+    /// pools with a separate LP token are priced by either address, so
+    /// settings may name either one, while the removal must name both.
+    function _isSettingsLiquidity(
+        PositionSettings memory settings,
+        RemoveLiquidityParams calldata remove
+    ) private view returns (bool) {
+        if (remove.router == settings.router && remove.lpToken == settings.pool)
+        {
+            return true;
+        }
+        CurveLiquidityPool memory pool =
+            _curvePool(settings.router, settings.pool);
+        return pool.lpToken != address(0) && remove.router == pool.pool
+            && remove.lpToken == pool.lpToken
+            && (settings.router == pool.pool || settings.router == pool.lpToken);
+    }
+
+    /// @dev Compound-only settings may leave the pool unset. A vault over a
+    /// pool (Ichi, Kodiak Island) mints its own LP token, so its settings may
+    /// name the underlying pool and the vault as the router.
+    function _isSettingsLpToken(
+        PositionSettings memory settings,
+        address lpToken
+    ) private view returns (bool) {
+        address pool = settings.pool;
+        if (pool == address(0) || pool == lpToken) return true;
+        if (lpToken == address(0)) return false;
+        return
+            lpToken == settings.router
+                || _curvePool(pool, pool).lpToken == lpToken;
+    }
+
+    /// @dev The Curve pool `target` names, by its own or its LP token's
+    /// address, as resolved by the connector registered for `source`. Zero
+    /// for every other kind of pool.
+    function _curvePool(
+        address source,
+        address target
+    ) private view returns (CurveLiquidityPool memory pool) {
+        if (!connectorRegistry.hasConnector(source)) return pool;
+        try ICurveResolverSource(connectorRegistry.connectorOf(source))
+            .resolver() returns (
+            ICurveLiquidityResolver resolver
+        ) {
+            try resolver.poolInfo(target) returns (
+                CurveLiquidityPool memory info
+            ) {
+                pool = info;
+            } catch { }
+        } catch { }
     }
 
     /* Simple Private */

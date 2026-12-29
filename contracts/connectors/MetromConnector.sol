@@ -26,6 +26,8 @@ struct MetromClaimExtraData {
 }
 
 contract MetromConnector is INftFarmConnector, DelegateModule {
+    error InvalidReceiver(address receiver);
+
     ConnectorRegistry public immutable connectorRegistry;
 
     constructor(
@@ -43,6 +45,13 @@ contract MetromConnector is INftFarmConnector, DelegateModule {
     ) external override {
         MetromClaimExtraData memory claimExtraData =
             abi.decode(extraData, (MetromClaimExtraData));
+
+        // Metrom authenticates the caller and pays whichever receiver the
+        // bundle names, so the payload must not name anyone but the Sickle.
+        for (uint256 i; i < claimExtraData.bundles.length; ++i) {
+            address receiver = claimExtraData.bundles[i].receiver;
+            if (receiver != address(this)) revert InvalidReceiver(receiver);
+        }
 
         IMetrom(position.farm.stakingContract).claimRewards(
             claimExtraData.bundles

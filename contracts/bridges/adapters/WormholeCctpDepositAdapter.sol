@@ -3,6 +3,7 @@ pragma solidity ^0.8.17;
 
 import { SafeTransferLib } from "solmate/utils/SafeTransferLib.sol";
 import { BridgeAdapterBase } from "./BridgeAdapterBase.sol";
+import { BridgeDepositGuard } from "./BridgeDepositGuard.sol";
 import {
     IWormholeCircleIntegration
 } from "contracts/bridges/interfaces/IWormholeCircleIntegration.sol";
@@ -17,7 +18,10 @@ import {
 /// adapters. Wormhole's Circle Integration contract verifies the paired
 /// Wormhole and Circle messages, enforces replay protection, and requires this
 /// adapter to be the encoded mint recipient before USDC is minted here.
-contract WormholeCctpDepositAdapter is BridgeAdapterBase {
+/// @dev The caller picks the gas. A redemption whose deposit runs out of gas
+/// reverts `ComposeOutOfGas()`, so both messages stay redeemable; see
+/// `BridgeDepositGuard`.
+contract WormholeCctpDepositAdapter is BridgeAdapterBase, BridgeDepositGuard {
     BridgeDepositStrategy public immutable strategy;
     IWormholeCircleIntegration public immutable circleIntegration;
 
@@ -41,38 +45,25 @@ contract WormholeCctpDepositAdapter is BridgeAdapterBase {
         IWormholeCircleIntegration.DepositWithPayload memory deposit =
             circleIntegration.redeemTokensWithPayload(redeemParams);
 
-        (
-            address sickleOwner,
-            BridgeDepositStrategy.DepositParams memory params,
-            bytes32 intentId,
-            uint256 deadline,
-            bytes memory signature
-        ) = abi.decode(
-            deposit.payload,
-            (
-                address,
-                BridgeDepositStrategy.DepositParams,
-                bytes32,
-                uint256,
-                bytes
-            )
-        );
+        GuardedDeposit memory d;
+        (d.sickleOwner, d.params, d.intentId, d.deadline, d.signature) =
+            abi.decode(
+                deposit.payload,
+                (
+                    address,
+                    BridgeDepositStrategy.DepositParams,
+                    bytes32,
+                    uint256,
+                    bytes
+                )
+            );
 
-        address localToken = address(uint160(uint256(deposit.token)));
+        d.token = address(uint160(uint256(deposit.token)));
+        d.amount = deposit.amount;
         if (msg.value > 0) {
-            SafeTransferLib.safeTransferETH(sickleOwner, msg.value);
+            SafeTransferLib.safeTransferETH(d.sickleOwner, msg.value);
         }
-        SafeTransferLib.safeTransfer(
-            localToken, address(strategy), deposit.amount
-        );
-        strategy.executeDeposit(
-            localToken,
-            deposit.amount,
-            sickleOwner,
-            params,
-            intentId,
-            deadline,
-            signature
-        );
+        SafeTransferLib.safeTransfer(d.token, address(strategy), d.amount);
+        _executeDepositGuarded(strategy, d);
     }
 }

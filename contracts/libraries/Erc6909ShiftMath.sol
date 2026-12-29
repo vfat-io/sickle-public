@@ -31,6 +31,9 @@ import {
 import {
     INftLiquidityConnector
 } from "contracts/interfaces/INftLiquidityConnector.sol";
+import {
+    PoolId
+} from "contracts/interfaces/external/uniswap/v4/types/PoolId.sol";
 import { ConnectorRegistry } from "contracts/ConnectorRegistry.sol";
 import { Sickle } from "contracts/Sickle.sol";
 import { IShiftMath } from "contracts/interfaces/libraries/IShiftMath.sol";
@@ -52,6 +55,18 @@ import {
     RebalancePriceOutOfBounds,
     RebalancePriceBoundsMalformed
 } from "contracts/libraries/ShiftMath.sol";
+
+interface IErc6909Balance {
+    function balanceOf(
+        address owner,
+        uint256 id
+    ) external view returns (uint256);
+}
+
+/// @dev The Sickle already holds shares of the range a rebalance would mint.
+error RebalanceTargetOccupied(uint256 rangeId);
+/// @dev Without shift, an automated rebalance must land around the pool price.
+error RebalanceTargetExcludesTick(int24 tick, int24 tickLower, int24 tickUpper);
 
 /// @notice Rebalance/compound validation for owner-accounted ERC-6909 LP
 /// ranges. Geometry is intentionally copied from the baseline ShiftMath;
@@ -139,7 +154,7 @@ contract Erc6909ShiftMath is IShiftMath {
         RebalancePriceBounds memory bounds,
         ConnectorRegistry connectorRegistry
     )
-        external
+        public
         override
         returns (
             NftSettings memory settings,
@@ -154,8 +169,101 @@ contract Erc6909ShiftMath is IShiftMath {
         (isShift, expectedLower, expectedUpper) =
             _shiftSetup(key, settings, params, connectorRegistry);
         _checkRebalancePriceGuard(
-            key, settings, params, bounds, connectorRegistry
+            key, settings, params, bounds, connectorRegistry, isShift
         );
+    }
+
+    /// @notice `preMintRebalanceChecks`, with everything
+    /// `postMintRebalanceChecks` needs packed into bytes for the strategy to
+    /// hold until `afterRebalanceFor`.
+    function beforeRebalanceFor(
+        INftSettingsRegistry nftSettingsRegistry,
+        Sickle sickle,
+        NftRebalance calldata params,
+        RebalancePriceBounds memory bounds,
+        ConnectorRegistry connectorRegistry
+    ) external returns (bytes memory checks) {
+        NftKey memory key = NftKey({
+            sickle: sickle,
+            nftManager: params.position.nft,
+            tokenId: params.position.tokenId
+        });
+        (
+            NftSettings memory settings,
+            bool isShift,
+            int24 expectedLower,
+            int24 expectedUpper
+        ) = preMintRebalanceChecks(
+            nftSettingsRegistry, key, params, bounds, connectorRegistry
+        );
+        return abi.encode(
+            key,
+            settings,
+            isShift,
+            expectedLower,
+            expectedUpper,
+            connectorRegistry
+        );
+    }
+
+    /// @param checks The return value of `beforeRebalanceFor`.
+    function afterRebalanceFor(
+        bytes calldata checks,
+        uint256 newTokenId
+    ) external view {
+        (
+            NftKey memory key,
+            NftSettings memory settings,
+            bool isShift,
+            int24 expectedLower,
+            int24 expectedUpper,
+            ConnectorRegistry connectorRegistry
+        ) = abi.decode(
+            checks, (NftKey, NftSettings, bool, int24, int24, ConnectorRegistry)
+        );
+        postMintRebalanceChecks(
+            key,
+            settings,
+            newTokenId,
+            isShift,
+            expectedLower,
+            expectedUpper,
+            connectorRegistry
+        );
+    }
+
+    /// @notice Rejects a rebalance into a range the Sickle already holds, and
+    /// returns the id the rebalance has to mint.
+    /// @dev An ERC-6909 id is derived from the pool and ticks, so minting an
+    /// existing range adds to it instead of creating a new position. The
+    /// rebalance would then merge the two and overwrite the settings of the
+    /// one already there. Ledger balances include staked shares.
+    ///
+    /// Settings left on a range with no balance do not count as occupied.
+    /// Unlike Ekubo, this lane keeps settings after a full exit, so rejecting
+    /// them would block every rebalance back into a range the user once left,
+    /// and shift mode has only one valid target.
+    function checkRebalanceTarget(
+        Sickle sickle,
+        NftRebalance calldata params,
+        ConnectorRegistry connectorRegistry
+    ) external view returns (uint256 targetId) {
+        address nft = address(params.position.nft);
+        address connector = connectorRegistry.connectorOf(nft);
+        NftAddLiquidity calldata addLp = params.increase.zap.addLiquidityParams;
+        targetId = IErc6909LiquidityConnector(connector)
+            .rangeIdOf(
+                PoolId.wrap(
+                    INftLiquidityConnector(connector)
+                    .positionPoolKey(address(0), nft, params.position.tokenId)
+                    .poolId
+                ),
+                addLp.tickLower,
+                addLp.tickUpper
+            );
+        if (IErc6909Balance(nft).balanceOf(address(sickle), targetId) != 0) {
+            revert RebalanceTargetOccupied(targetId);
+        }
     }
 
     function postMintRebalanceChecks(
@@ -166,7 +274,7 @@ contract Erc6909ShiftMath is IShiftMath {
         int24 expectedLower,
         int24 expectedUpper,
         ConnectorRegistry connectorRegistry
-    ) external view override {
+    ) public view override {
         baseShiftMath.postMintRebalanceChecks(
             key,
             settings,
@@ -273,13 +381,14 @@ contract Erc6909ShiftMath is IShiftMath {
 
     /// @dev Stale-quote guard, copied from
     /// ShiftMath._checkRebalancePriceGuardInner (see its doc for the
-    /// rationale).
+    /// rationale), plus the in-range requirement for non-shift targets.
     function _checkRebalancePriceGuard(
         NftKey memory key,
         NftSettings memory settings,
         NftRebalance calldata params,
         RebalancePriceBounds memory bounds,
-        ConnectorRegistry connectorRegistry
+        ConnectorRegistry connectorRegistry,
+        bool isShift
     ) private view {
         NftAddLiquidity calldata addLp = params.increase.zap.addLiquidityParams;
         NftPoolInfo memory poolInfo = INftLiquidityConnector(
@@ -291,6 +400,17 @@ contract Erc6909ShiftMath is IShiftMath {
                 || (poolInfo.tick < addLp.tickLower && addLp.amount1Min > 0)
         ) {
             revert RebalanceTargetOutOfRange(
+                poolInfo.tick, addLp.tickLower, addLp.tickUpper
+            );
+        }
+        // Shift targets are derived from the user's own config, which may ask
+        // for a range beside the price. Any other target is the keeper's pick.
+        if (
+            !isShift
+                && (poolInfo.tick < addLp.tickLower
+                    || poolInfo.tick >= addLp.tickUpper)
+        ) {
+            revert RebalanceTargetExcludesTick(
                 poolInfo.tick, addLp.tickLower, addLp.tickUpper
             );
         }

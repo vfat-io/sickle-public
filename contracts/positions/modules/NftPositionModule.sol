@@ -23,6 +23,7 @@ import {
     NftPosition,
     SimpleNftHarvest
 } from "contracts/structs/NftFarmStrategyStructs.sol";
+import { NftDestinationPool } from "contracts/libraries/NftDestinationPool.sol";
 import { NftPoolKey } from "contracts/structs/NftLiquidityStructs.sol";
 import { NftKey } from "contracts/structs/NftSettingsStructs.sol";
 import { NftZapIn } from "contracts/structs/NftZapStructs.sol";
@@ -313,10 +314,10 @@ contract NftPositionModule is PositionModuleBase {
     /// @dev The legacy CompoundTarget of a destination. A V4-style connector
     /// derives a PoolId without a factory; a V3-style one reports the pool
     /// given the manager's factory. Managers that expose no factory (the
-    /// Shadow-style CL managers) fall back to the pool the destination's own
-    /// legacy opt-in declares for its farm, as MultiFarmStrategy requires:
-    /// the pool only labels the destination, and every deposit still goes
-    /// into the exact NFT the keeper names, after the custody check.
+    /// Shadow-style CL managers) use the factory of the pool the destination's
+    /// own legacy opt-in declares, and that pool itself when it exposes none
+    /// either. Every deposit still goes into the exact NFT the keeper names,
+    /// after the custody check.
     function _target(
         Sickle sickle,
         NftPosition memory p
@@ -332,21 +333,16 @@ contract NftPositionModule is PositionModuleBase {
                 return CompoundTarget(p.farm, key.poolId, address(0));
             }
         } catch { }
-        address pool;
-        try p.nft.factory() returns (address poolFactory) {
-            try connector.positionPoolKey(
-                poolFactory, address(p.nft), p.tokenId
-            ) returns (
-                NftPoolKey memory key
-            ) {
-                pool = key.poolAddress;
-            } catch { }
-        } catch { }
-        if (pool == address(0)) pool = _declaredPool(sickle, p);
+        address declared = _declaredPool(sickle, p);
+        address pool =
+            NftDestinationPool.derive(connector, p.nft, p.tokenId, declared);
+        if (pool == address(0)) pool = declared;
         if (pool == address(0)) revert DestinationPoolNotDeclared();
         return CompoundTarget(p.farm, bytes32(0), pool);
     }
 
+    /// @dev Only a destination's own opt-in declares its pool. One that claims
+    /// from another farm is a source, and declares the pool it compounds into.
     function _declaredPool(
         Sickle sickle,
         NftPosition memory p
@@ -357,6 +353,8 @@ contract NftPositionModule is PositionModuleBase {
             !config.enabled || config.targetPoolId != bytes32(0)
                 || config.target.stakingContract != p.farm.stakingContract
                 || config.target.poolIndex != p.farm.poolIndex
+                || config.source.stakingContract != p.farm.stakingContract
+                || config.source.poolIndex != p.farm.poolIndex
         ) return address(0);
         return config.targetPool;
     }

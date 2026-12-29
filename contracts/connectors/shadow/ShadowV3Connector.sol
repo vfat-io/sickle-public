@@ -12,6 +12,7 @@ import {
     NftPoolKey
 } from "contracts/interfaces/INftLiquidityConnector.sol";
 import { NftPosition } from "contracts/structs/NftFarmStrategyStructs.sol";
+import { IGaugeRegistryVoter } from "contracts/connectors/GaugeRegistry.sol";
 import {
     ShadowRewardBehavior,
     ShadowV3GaugeClaim
@@ -28,6 +29,16 @@ struct ShadowClaimExtraData {
 }
 
 contract ShadowV3Connector is UniswapV3Connector, ShadowV3GaugeClaim {
+    error NotClGauge(address gauge);
+
+    IGaugeRegistryVoter public immutable voter;
+
+    constructor(
+        IGaugeRegistryVoter voter_
+    ) {
+        voter = voter_;
+    }
+
     function claim(
         NftPosition calldata position,
         address[] memory, // rewardTokens not used here
@@ -53,6 +64,11 @@ contract ShadowV3Connector is UniswapV3Connector, ShadowV3GaugeClaim {
             // Claim from previous gauge if applicable
             ShadowClaimExtraData memory extra =
                 abi.decode(extraData, (ShadowClaimExtraData));
+
+            // The Sickle calls this address, and the payload may come from a
+            // keeper. The voter still recognises killed gauges, so their
+            // leftover rewards stay claimable.
+            if (!voter.isClGauge(extra.gauge)) revert NotClGauge(extra.gauge);
 
             _claimGaugeRewards(
                 extra.gauge, position.tokenId, extra.claimTokens, extra.behavior

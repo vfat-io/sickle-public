@@ -152,6 +152,11 @@ contract MetricManagedStrategy is MetricStrategy, EIP712, IMetricDeposit {
         );
     }
 
+    /// @notice Keeper rebalance of an opted-in salt into the bins its owner's
+    /// settings select, with the share shape the position holds now.
+    /// @dev `params.addition.weights.shares` is ignored. Anyone can add
+    /// liquidity to another owner's Metric position, so shares read off chain
+    /// may be stale when the call lands; the live ones are used instead.
     function rebalanceFor(
         Sickle sickle,
         MetricMove calldata params
@@ -161,8 +166,13 @@ contract MetricManagedStrategy is MetricStrategy, EIP712, IMetricDeposit {
         if (!_samePosition(position, params.addition.position)) {
             revert InvalidMove();
         }
-        settingsRegistry.validateRebalance(sickle, params);
-        _move(sickle, params);
+        MetricMove memory live = params;
+        live.addition.weights.shares = settingsRegistry.connector()
+            .positionShares(
+                position, address(sickle), params.removal.deltas.binIdxs
+            );
+        settingsRegistry.validateRebalance(sickle, live);
+        _move(sickle, live);
         _call(
             sickle,
             address(moveLib),
@@ -291,7 +301,7 @@ contract MetricManagedStrategy is MetricStrategy, EIP712, IMetricDeposit {
 
     function _move(
         Sickle sickle,
-        MetricMove calldata params
+        MetricMove memory params
     ) private {
         _call(
             sickle,

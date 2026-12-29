@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.17;
 
+import { BridgeDepositGuard } from "./BridgeDepositGuard.sol";
 import { CcipAdapterBase } from "./CcipAdapterBase.sol";
 import {
     BridgeDepositStrategy
@@ -12,7 +13,11 @@ import {
 /// @title CcipDepositAdapter
 /// @notice Receives Chainlink CCIP token + deposit messages and forwards them
 /// into `BridgeDepositStrategy`.
-contract CcipDepositAdapter is CcipAdapterBase {
+/// @dev The source message fixes the callback gas. A deposit that runs out of
+/// it reverts `ComposeOutOfGas()`: CCIP then takes the tokens back and marks
+/// the message failed, and it can be executed manually with a higher gas
+/// limit. See `BridgeDepositGuard`.
+contract CcipDepositAdapter is CcipAdapterBase, BridgeDepositGuard {
     error ZeroAddress();
 
     event CcipDepositReceived(
@@ -47,64 +52,41 @@ contract CcipDepositAdapter is CcipAdapterBase {
         CcipClient.EVMTokenAmount calldata tokenAmount =
             message.destTokenAmounts[0];
 
-        (
-            address sickleOwner,
-            BridgeDepositStrategy.DepositParams memory params,
-            bytes32 intentId,
-            uint256 deadline,
-            bytes memory signature
-        ) = abi.decode(
-            message.data,
-            (
-                address,
-                BridgeDepositStrategy.DepositParams,
-                bytes32,
-                uint256,
-                bytes
-            )
-        );
-
-        uint256 forwarded = _forwardDelivered(
-            tokenAmount.token, tokenAmount.amount, address(strategy)
-        );
-        if (count == 1) {
-            strategy.executeDeposit(
-                tokenAmount.token,
-                forwarded,
-                sickleOwner,
-                params,
-                intentId,
-                deadline,
-                signature
+        GuardedDeposit memory d;
+        (d.sickleOwner, d.params, d.intentId, d.deadline, d.signature) =
+            abi.decode(
+                message.data,
+                (
+                    address,
+                    BridgeDepositStrategy.DepositParams,
+                    bytes32,
+                    uint256,
+                    bytes
+                )
             );
-        } else {
+
+        d.token = tokenAmount.token;
+        d.amount =
+            _forwardDelivered(d.token, tokenAmount.amount, address(strategy));
+        if (count == 2) {
             CcipClient.EVMTokenAmount calldata gasAmount =
                 message.destTokenAmounts[1];
-            _requireDistinctTokens(tokenAmount.token, gasAmount.token);
-            uint256 forwardedGas = _forwardDelivered(
-                gasAmount.token, gasAmount.amount, address(strategy)
-            );
-            strategy.executeDepositWithNativeGasDropToken(
-                tokenAmount.token,
-                forwarded,
-                gasAmount.token,
-                forwardedGas,
-                sickleOwner,
-                params,
-                intentId,
-                deadline,
-                signature
+            _requireDistinctTokens(d.token, gasAmount.token);
+            d.gasToken = gasAmount.token;
+            d.gasAmount = _forwardDelivered(
+                d.gasToken, gasAmount.amount, address(strategy)
             );
         }
+        _executeDepositGuarded(strategy, d);
 
         emit CcipDepositReceived(
             message.messageId,
             message.sourceChainSelector,
             sender,
-            tokenAmount.token,
-            forwarded,
-            sickleOwner,
-            intentId
+            d.token,
+            d.amount,
+            d.sickleOwner,
+            d.intentId
         );
     }
 }

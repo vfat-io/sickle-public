@@ -99,6 +99,11 @@ contract UniswapV4Adapter is DexAdapterBase {
         }
 
         if (step.tokenIn != address(0)) {
+            // Permit2 debits the nominal amount pulled, so what is left of the
+            // grant is exactly the input the pool did not take.
+            (uint160 unspent,,) = IAllowanceTransfer(PERMIT2)
+                .allowance(msg.sender, step.tokenIn, step.router);
+            if (unspent != 0) revert PartialFill();
             if (!hasFixedPermit2Allowance) {
                 _adapterApprove(step.tokenIn, PERMIT2, 0);
             }

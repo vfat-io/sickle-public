@@ -48,6 +48,10 @@ contract ThenaIncentiveMakerConnector is INftFarmConnector, PositionValue {
         }
     }
 
+    /// @dev Exiting farming credits the pending rewards to the Sickle inside
+    /// AlgebraEternalFarming and transfers nothing. That is left as is: a
+    /// withdrawal has no reward tokens to charge or sweep, so paying them out
+    /// here would leave them loose in the Sickle. `claim` collects the credit.
     function withdrawNft(
         NftPosition calldata position,
         bytes calldata // extraData
@@ -59,6 +63,14 @@ contract ThenaIncentiveMakerConnector is INftFarmConnector, PositionValue {
         }
     }
 
+    /// @dev Algebra keeps rewards in two steps: farming credits an owner's
+    /// balance per token, and `claimReward` pays it out to that owner only.
+    /// `collectRewards` is one source of credit; exiting farming and changing a
+    /// staked position's liquidity are others. So this always pays the whole
+    /// credit, including what earlier withdrawals left behind, whether or not
+    /// the position is still staked. The credit is shared by all of the
+    /// Sickle's positions, and `position` only selects the pool whose reward
+    /// tokens are paid.
     function claim(
         NftPosition calldata position,
         address[] memory, // rewardTokens
@@ -66,31 +78,40 @@ contract ThenaIncentiveMakerConnector is INftFarmConnector, PositionValue {
         uint128, // maxAmount1
         bytes calldata // extraData
     ) external override {
-        if (!_isTokenStaked(position)) {
-            return;
-        }
-
         (IncentiveKey memory incentiveKey, IFarmingCenter farmingCenter) =
             _get_incentive_key_and_farming_center(position);
-        (uint256 reward, uint256 bonusReward) =
+
+        // Farming takes no custody, so someone else may have staked the NFT
+        // since it left the Sickle, and only its controller may collect.
+        if (
+            _isTokenStaked(position)
+                && position.nft.ownerOf(position.tokenId) == address(this)
+        ) {
             farmingCenter.collectRewards(incentiveKey, position.tokenId);
-        if (reward > 0) {
-            farmingCenter.claimReward(
-                incentiveKey.rewardToken, address(this), reward
-            );
         }
-        if (bonusReward > 0) {
-            farmingCenter.claimReward(
-                incentiveKey.bonusRewardToken, address(this), bonusReward
-            );
+
+        _claim_credited_reward(farmingCenter, incentiveKey.rewardToken);
+        _claim_credited_reward(farmingCenter, incentiveKey.bonusRewardToken);
+    }
+
+    function _claim_credited_reward(
+        IFarmingCenter farmingCenter,
+        address token
+    ) private {
+        if (token == address(0)) return;
+        uint256 credited = IAlgebraEternalFarming(
+                farmingCenter.eternalFarming()
+            ).rewards(address(this), token);
+        if (credited > 0) {
+            // Zero requests the entire credited balance.
+            farmingCenter.claimReward(token, address(this), 0);
         }
     }
 
     /// @dev Token-level: is this position in farming at all, whoever owns it.
-    /// `claim` and `earned` only need that much — they ask "is there anything
-    /// to collect", not "who controls it" — so they call this rather than the
-    /// user-bound `isStaked` below, which would reject them for passing a zero
-    /// user.
+    /// `earned` only needs that much. It asks "is there anything to collect",
+    /// not "who controls it", so it calls this rather than the user-bound
+    /// `isStaked` below, which would reject it for passing a zero user.
     function _isTokenStaked(
         NftPosition calldata position
     ) internal view returns (bool) {
@@ -115,6 +136,9 @@ contract ThenaIncentiveMakerConnector is INftFarmConnector, PositionValue {
             && _isTokenStaked(position);
     }
 
+    /// @dev Rewards this position is accruing. Credit already owed to the
+    /// Sickle is not included, because it belongs to no single position; read
+    /// `AlgebraEternalFarming.rewards(sickle, token)` for it.
     function earned(
         address, // user
         NftPosition calldata position,

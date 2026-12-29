@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.17;
 
+import { SafeTransferLib } from "solmate/utils/SafeTransferLib.sol";
 import { BridgeAdapterBase } from "./BridgeAdapterBase.sol";
 import {
     OFTComposeMsgCodec
@@ -24,7 +25,12 @@ abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
     error UnauthorizedExecutor(address executor);
     error ComposeOutOfGas();
     error ZeroAddress();
-    error InsufficientNativeBalance(uint256 expectedAmount, uint256 actualBalance);
+    /// Thrown by the inherited `rescueETH(address)`. Use
+    /// `rescueETH(address,uint256)`.
+    error RescueAmountRequired();
+    error InsufficientNativeBalance(
+        uint256 expectedAmount, uint256 actualBalance
+    );
     error InsufficientTokenBalance(
         address token, uint256 expectedAmount, uint256 actualBalance
     );
@@ -47,11 +53,19 @@ abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
 
     /// @notice Emitted when the outer `lzCompose` authorized a guid but
     /// the inner processing reverted.
-    /// The guid stays consumed (so a LayerZero retry cannot replay against
-    /// later same-token funds), the inbound tokens stay parked on the
-    /// adapter, and admins must rescue them via `rescueTokens` /
-    /// `rescueETH`. `reason` is the raw revert payload from the inner
-    /// self-call for off-chain triage.
+    /// The guid stays consumed, so a LayerZero retry cannot replay against
+    /// later same-token funds. `reason` is the raw revert payload from the
+    /// inner self-call for off-chain triage.
+    ///
+    /// This event does not prove that the delivery's `amountLD` is on the
+    /// adapter. `InsufficientNativeBalance` and `InsufficientTokenBalance`
+    /// mean it was missing, for example because it was rescued earlier; do
+    /// not rescue any principal for them. For other reasons, first subtract
+    /// the deliveries that are still queued or parked from the balance. The
+    /// remainder must cover `amountLD`, or the rescue takes another user's
+    /// funds. Principal is the pool's asset: `rescueTokens` for an ERC20 pool,
+    /// `rescueETH` for a native pool. `msg.value` sent with the compose is
+    /// always native ETH and is rescued separately.
     event ComposeProcessingFailed(
         bytes32 indexed guid,
         address indexed from,
@@ -72,7 +86,8 @@ abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
     mapping(uint32 => bool) public whitelistedSourceEids;
 
     /// @notice LayerZero V2 executors authorized to drive `lzCompose` on this
-    /// adapter (in addition to `admin` and payload-authenticated beneficiaries).
+    /// adapter (in addition to `admin` and payload-authenticated
+    /// beneficiaries).
     mapping(address => bool) public whitelistedExecutors;
 
     address[] private _pools;
@@ -112,7 +127,8 @@ abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
     /// consumed. Dispatches downstream processing through an explicit-gas
     /// self-call that reverts `ComposeOutOfGas` if the inner call exhausts its
     /// gas budget (leaving `EndpointV2.composeQueue` retriable), while genuine
-    /// non-OOG reverts keep `_guid` consumed and emit `ComposeProcessingFailed`.
+    /// non-OOG reverts keep `_guid` consumed and emit
+    /// `ComposeProcessingFailed`.
     function lzCompose(
         address _from,
         bytes32 _guid,
@@ -211,7 +227,7 @@ abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
         if (token == address(0)) {
             // `msg.value` is a separate LayerZero native drop (forwarded
             // downstream by the route adapter), not part of the bridged
-            // delivery — exclude it so wrapping `amountLD` cannot dip into it.
+            // delivery. Exclude it so wrapping `amountLD` cannot spend it.
             uint256 balance = address(this).balance - msg.value;
             if (balance < amountLD) {
                 revert InsufficientNativeBalance(amountLD, balance);
@@ -396,6 +412,13 @@ abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
         // revert without reverting. An OOG revert or any pre-consume check
         // above rolls back this assignment so `EndpointV2.composeQueue` stays
         // retriable.
+        //
+        // A balance below `amountLD` consumes the guid too, and must. The
+        // adapter cannot tell a delivery that was already rescued from one
+        // that was starved by an oversized rescue. If the shortfall reverted
+        // instead, a rescued delivery's compose would stay queued and could
+        // later run on another user's funds. Healthy deliveries are protected
+        // by the explicit amounts on `rescueTokens` / `rescueETH`.
         if (consumedComposeGuid[_guid]) {
             revert ComposeAlreadyConsumed(_guid);
         }
@@ -407,16 +430,35 @@ abstract contract StargateAdapterBase is BridgeAdapterBase, ILayerZeroComposer {
     }
 
     /// @notice Admin handle to invalidate a compose `_guid` so it can
-    /// never trigger an `lzCompose` callback on this adapter. Intended to
-    /// pair with `rescueTokens` /
-    /// `rescueETH` after a failed delivery: rescue the parked funds, then
-    /// (or simultaneously) invalidate the guid so the still-queued
-    /// LayerZero compose cannot replay against a later balance.
+    /// never trigger an `lzCompose` callback on this adapter. Required when
+    /// rescuing a delivery whose compose has not run: invalidate the guid
+    /// before, or in the same transaction as, `rescueTokens` / `rescueETH`.
+    /// Otherwise the queued compose can spend another delivery's balance. A
+    /// guid reported by `ComposeProcessingFailed` is already consumed.
     function invalidateComposeGuid(
         bytes32 guid
     ) external onlyAdmin {
         if (consumedComposeGuid[guid]) return;
         consumedComposeGuid[guid] = true;
         emit ComposeGuidConsumed(guid);
+    }
+
+    /// @notice Recover `amount` of native ETH held by this adapter.
+    /// @dev Takes an explicit amount, like `rescueTokens`, because the balance
+    /// can include native deliveries whose compose has not run yet. Reverts
+    /// when `amount` exceeds the balance.
+    function rescueETH(
+        address to,
+        uint256 amount
+    ) external onlyAdmin {
+        SafeTransferLib.safeTransferETH(to, amount);
+    }
+
+    /// @dev The inherited form sends the whole balance, including deliveries
+    /// that are still pending, so it is disabled here.
+    function rescueETH(
+        address
+    ) external pure override {
+        revert RescueAmountRequired();
     }
 }

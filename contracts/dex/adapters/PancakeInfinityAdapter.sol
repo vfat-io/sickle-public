@@ -29,6 +29,7 @@ import {
 /// the Pancake-flavoured `PoolKey`.
 contract PancakeInfinityAdapter is DexAdapterBase {
     error PartialFill();
+    error AmountInTooLarge();
 
     // Pancake's UniversalRouter command shares the byte value of
     // Uniswap V4's command (0x10).
@@ -58,6 +59,7 @@ contract PancakeInfinityAdapter is DexAdapterBase {
         SwapStep calldata step,
         uint256 amountIn
     ) internal override returns (uint256) {
+        if (amountIn > type(uint128).max) revert AmountInTooLarge();
         PancakePoolKey memory poolKey =
             abi.decode(step.dexData, (PancakePoolKey));
         if (poolKey.hooks != IHooks(address(0))) {
@@ -111,6 +113,11 @@ contract PancakeInfinityAdapter is DexAdapterBase {
         }
 
         if (step.tokenIn != address(0)) {
+            // Permit2 debits the nominal amount pulled, so what is left of the
+            // grant is exactly the input the pool did not take.
+            (uint160 unspent,,) = IAllowanceTransfer(PANCAKE_INFINITY_PERMIT2)
+                .allowance(msg.sender, step.tokenIn, step.router);
+            if (unspent != 0) revert PartialFill();
             if (!hasFixedPermit2Allowance) {
                 _adapterApprove(step.tokenIn, PANCAKE_INFINITY_PERMIT2, 0);
             }

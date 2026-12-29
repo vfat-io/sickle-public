@@ -77,6 +77,7 @@ import {
 /// `UniswapV4Adapter`, so nothing here relies on that word.
 contract UniswapV4ArcAdapter is DexAdapterBase {
     error PartialFill();
+    error AmountInTooLarge();
 
     uint8 internal constant V4_SWAP = 0x10;
 
@@ -109,6 +110,7 @@ contract UniswapV4ArcAdapter is DexAdapterBase {
         SwapStep calldata step,
         uint256 amountIn
     ) internal virtual override returns (uint256) {
+        if (amountIn > type(uint128).max) revert AmountInTooLarge();
         PoolKey memory poolKey = abi.decode(step.dexData, (PoolKey));
         if (poolKey.hooks != IHooks(address(0))) {
             allowlist.requireAllowedHook(address(poolKey.hooks));
@@ -159,6 +161,11 @@ contract UniswapV4ArcAdapter is DexAdapterBase {
         }
 
         if (step.tokenIn != address(0)) {
+            // Permit2 debits the nominal amount pulled, so what is left of the
+            // grant is exactly the input the pool did not take.
+            (uint160 unspent,,) = IAllowanceTransfer(PERMIT2)
+                .allowance(msg.sender, step.tokenIn, step.router);
+            if (unspent != 0) revert PartialFill();
             if (!hasFixedPermit2Allowance) {
                 _adapterApprove(step.tokenIn, PERMIT2, 0);
             }
