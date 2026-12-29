@@ -8,7 +8,9 @@ import {
 import {
     IAlgebraIntegralSwapRouter
 } from "contracts/interfaces/external/algebra/IAlgebraIntegralSwapRouter.sol";
-import { DexAdapterBase } from "contracts/dex/DexAdapterBase.sol";
+import {
+    ExactInputRouterAdapterBase
+} from "contracts/dex/ExactInputRouterAdapterBase.sol";
 
 /// @title AlgebraRouterAdapter
 /// @notice Per-DEX adapter for `DexType.Algebra` covering both classic
@@ -16,7 +18,7 @@ import { DexAdapterBase } from "contracts/dex/DexAdapterBase.sol";
 /// (8-param selector with explicit deployer). When `dexData.length == 32`
 /// it's Integral with `(address deployer)`; otherwise it's classic with
 /// empty dexData.
-contract AlgebraRouterAdapter is DexAdapterBase {
+contract AlgebraRouterAdapter is ExactInputRouterAdapterBase {
     /// Nonzero `deployer` arguments are rejected from this router adapter
     /// because we cannot derive the Algebra Integral router's factory on-chain
     /// to authorise the custom deployer. Custom-pool routes must use
@@ -27,7 +29,7 @@ contract AlgebraRouterAdapter is DexAdapterBase {
     constructor(
         address admin_,
         address allowlist_
-    ) DexAdapterBase(admin_, allowlist_) { }
+    ) ExactInputRouterAdapterBase(admin_, allowlist_) { }
 
     function version() external pure override returns (uint16) {
         return 1;
@@ -67,7 +69,7 @@ contract AlgebraRouterAdapter is DexAdapterBase {
             );
         }
 
-        _swapViaRouter(step.tokenIn, amountIn, step.router, data);
+        _swapExactInputViaRouter(step.tokenIn, amountIn, step.router, data);
         return 0;
     }
 }

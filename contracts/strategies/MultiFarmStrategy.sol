@@ -35,6 +35,7 @@ import {
     MultiCompoundSettingsRegistry,
     MultiCompoundConfig
 } from "contracts/MultiCompoundSettingsRegistry.sol";
+import { NftDestinationPool } from "contracts/libraries/NftDestinationPool.sol";
 import { NftPoolKey } from "contracts/structs/NftLiquidityStructs.sol";
 import { PositionKey } from "contracts/structs/PositionSettingsStructs.sol";
 import { NftKey } from "contracts/structs/NftSettingsStructs.sol";
@@ -492,6 +493,15 @@ contract MultiFarmStrategy is
         ) {
             revert TargetMismatch();
         }
+        // A destination opts in by naming its own farm. A config that claims
+        // from one farm and consolidates into another is a source: its NFT
+        // was never offered as a place to put other positions' rewards.
+        if (
+            config.source.stakingContract != config.target.stakingContract
+                || config.source.poolIndex != config.target.poolIndex
+        ) {
+            revert SourceFarmMismatch();
+        }
         if (
             params.zap.addLiquidityParams.nft != depositPosition.nft
                 || params.zap.addLiquidityParams.tokenId
@@ -532,11 +542,9 @@ contract MultiFarmStrategy is
         if (config.targetPoolId != targetPoolId) {
             revert TargetPoolMismatch(config.targetPoolId, targetPoolId);
         }
-        // The destination's own opt-in declares which pool it is in. V3-style
-        // managers cannot report this on-chain — their connectors need a pool
-        // factory and return a zero PoolId — so it is owner-declared and used
-        // only to require that every source agreed on the same destination
-        // pool. V4-style destinations leave it zero and rely on targetPoolId.
+        // The destination's own opt-in declares which pool it is in, and
+        // every source must have agreed on it. V4-style destinations leave it
+        // zero and rely on targetPoolId.
         targetPool = config.targetPool;
         // A V3-style destination reports no PoolId, so `targetPool` is the
         // only thing distinguishing two pools under one manager. Leaving it
@@ -544,8 +552,31 @@ contract MultiFarmStrategy is
         // equal, restoring the exact ambiguity the declaration removes — so a
         // destination whose PoolId is zero must declare its pool. V4-style
         // destinations carry a real PoolId and are exempt.
-        if (targetPoolId == bytes32(0) && targetPool == address(0)) {
-            revert DestinationPoolNotDeclared();
+        if (targetPoolId == bytes32(0)) {
+            if (targetPool == address(0)) revert DestinationPoolNotDeclared();
+            _checkDestinationPool(depositPosition, targetPool);
+        }
+    }
+
+    // Under a bare V3 manager a source in pool A that consolidates into pool B
+    // declares the same farm twice and pool B, exactly like pool B's own
+    // destination. Only the NFT's pool tells them apart, so the declaration
+    // must match it wherever it can be read. Managers and pools that expose no
+    // usable factory leave the owner's declaration as the only statement.
+    function _checkDestinationPool(
+        NftPosition calldata position,
+        address declared
+    ) private view {
+        address actual = NftDestinationPool.derive(
+            INftLiquidityConnector(
+                connectorRegistry.connectorOf(address(position.nft))
+            ),
+            position.nft,
+            position.tokenId,
+            declared
+        );
+        if (actual != address(0) && actual != declared) {
+            revert TargetPoolAddressMismatch(declared, actual);
         }
     }
 

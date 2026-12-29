@@ -327,7 +327,13 @@ contract MultiPositionStrategy is StrategyModule {
         bytes32 targetId = targetModule.targetIdOf(sickle, target.position);
         if (targetModule.destinationNeedsLink()) {
             PositionLink memory own = policy.link(sickle, target);
-            if (!own.enabled) revert DestinationNotLinked();
+            // A destination links to itself, so its link binds the farm the
+            // keeper names. A link bound to another farm is a source's.
+            if (
+                !own.enabled
+                    || own.binding
+                        != targetModule.sourceBinding(target.position, "")
+            ) revert DestinationNotLinked();
             if (own.targetId != targetId) {
                 revert TargetMismatch(sources.length);
             }

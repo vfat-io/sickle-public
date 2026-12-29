@@ -419,6 +419,9 @@ contract BalancerStrategy is
             BalancerStrategyFees.HarvestFor
         );
         emit BalancerExited(sickle, position.pool, position.gauge, bptAmount);
+        if (positionBalance(sickle, position) == 0) {
+            _disableAutoExit(sickle, position, key);
+        }
     }
 
     /// @notice The position's BPT: the Sickle's balance of the pool when
@@ -728,6 +731,22 @@ contract BalancerStrategy is
         data[4] =
             abi.encodeCall(ITransferLib.transferTokensToUser, (sweepTokens));
         sickle.multicall(targets, data);
+    }
+
+    /// @dev The consent was for the emptied position, not for one the owner
+    /// opens under the same key later. Read again after the exit, whose
+    /// payouts may call the owner.
+    function _disableAutoExit(
+        Sickle sickle,
+        BalancerPosition calldata position,
+        PositionKey memory key
+    ) private {
+        PositionSettings memory settings =
+            positionSettingsRegistry.getPositionSettings(key);
+        if (!settings.autoExit) return;
+        settings.autoExit = false;
+        delete settings.exitConfig;
+        _setPositionSettings(sickle, position, settings);
     }
 
     function _setPositionSettings(

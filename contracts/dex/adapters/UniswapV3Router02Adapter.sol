@@ -5,17 +5,19 @@ import { SwapStep, DexType } from "contracts/dex/SwapTypes.sol";
 import {
     ISwapRouter02
 } from "contracts/interfaces/external/uniswap/ISwapRouter.sol";
-import { DexAdapterBase } from "contracts/dex/DexAdapterBase.sol";
+import {
+    ExactInputRouterAdapterBase
+} from "contracts/dex/ExactInputRouterAdapterBase.sol";
 
 /// @title UniswapV3Router02Adapter
 /// @notice Per-DEX adapter for `DexType.UniswapV3Router02` (SwapRouter02
 /// ABI: no deadline in the struct, used by Uniswap V3 / PancakeV3). dexData
 /// encodes `uint24 fee`.
-contract UniswapV3Router02Adapter is DexAdapterBase {
+contract UniswapV3Router02Adapter is ExactInputRouterAdapterBase {
     constructor(
         address admin_,
         address allowlist_
-    ) DexAdapterBase(admin_, allowlist_) { }
+    ) ExactInputRouterAdapterBase(admin_, allowlist_) { }
 
     function version() external pure override returns (uint16) {
         return 1;
@@ -38,7 +40,7 @@ contract UniswapV3Router02Adapter is DexAdapterBase {
             0
         );
 
-        _swapViaRouter(step.tokenIn, amountIn, step.router, data);
+        _swapExactInputViaRouter(step.tokenIn, amountIn, step.router, data);
         return 0;
     }
 }

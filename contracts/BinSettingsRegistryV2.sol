@@ -9,9 +9,22 @@ import { BinAddLiquidity } from "contracts/structs/BinFarmStrategyStructs.sol";
 import { RewardBehavior } from "contracts/structs/PositionSettingsStructs.sol";
 import { ILBPair } from "contracts/interfaces/external/lfj/ILBPair.sol";
 
+/// @dev Implemented by this registry from the generation that records active
+/// keys. Earlier predecessors do not answer it.
+interface IActiveBinKeys {
+    function activeKeyHash(
+        address sickle,
+        ILBPair lbPair
+    ) external view returns (bytes32);
+}
+
 /// @notice Per-pair consent for automated Liquidity Book positions.
 /// @dev An owner opts in to a bin range, rather than an NFT token ID. A keeper
 /// may only withdraw shares from that range; rebalance updates it atomically.
+/// @dev LB shares stay in the Sickle whichever rewarder they earn from, so
+/// every key of one (Sickle, pair) names the same shares. Only the key the
+/// owner used last, the active one, authorizes a keeper: after a pair rotates
+/// its reward hook, settings left under the old hook no longer do.
 /// @dev Kept in a separate source unit: changing the legacy registry would
 /// change the metadata of the unchanged BinFarmStrategy that imports it.
 contract BinSettingsRegistryV2 is Admin {
@@ -40,10 +53,16 @@ contract BinSettingsRegistryV2 is Admin {
     error ShiftTargetOutsideCutoff();
     error IncompleteWithdrawal(uint256 id);
     error OnlyStrategy();
+    /// @notice The owner last managed this pair's shares under another key.
+    error InactiveBinKey(bytes32 activeKeyHash);
+    /// @notice An automated rebalance would mint into, or extend the consent
+    /// range over, a bin where the Sickle already holds other shares.
+    error RebalanceTargetOccupied(uint256 id);
 
     event BinSettingsSet(BinKey key, BinSettings settings);
     event BinRangeUpdated(BinKey key, uint24 rangeLow, uint24 rangeHigh);
     event BinSettingsCleared(BinKey key);
+    event BinKeyActivated(BinKey key);
     event StrategySet(address strategy);
     event BridgeStrategySet(address strategy);
 
@@ -57,6 +76,9 @@ contract BinSettingsRegistryV2 is Admin {
     /// @notice Local writes, including disabled/cleared settings, suppress
     /// fallback. A zero struct alone cannot represent an owner's revocation.
     mapping(bytes32 => bool) public overridesPrevious;
+    /// @dev Hash of (Sickle, pair) to the hash of its active key. Never
+    /// cleared, so an emptied position cannot revive another key's settings.
+    mapping(bytes32 => bytes32) private activeKeys;
 
     /// @notice Cleanup uses the executing Sickle's revocable caller policy.
     uint256 public constant OWNER_EXIT_VERSION = 2;
@@ -109,6 +131,49 @@ contract BinSettingsRegistryV2 is Admin {
             return settingsMap[hash];
         }
         return previousRegistry.getBinSettings(key);
+    }
+
+    /// @notice Hash of the key the owner last used for this pair, here or in
+    /// a predecessor that records it. Zero until then: untouched positions
+    /// keep the consent they read through.
+    function activeKeyHash(
+        address sickle,
+        ILBPair lbPair
+    ) public view returns (bytes32 active) {
+        active = activeKeys[keccak256(abi.encode(sickle, lbPair))];
+        if (active != bytes32(0) || address(previousRegistry) == address(0)) {
+            return active;
+        }
+        try IActiveBinKeys(address(previousRegistry))
+            .activeKeyHash(sickle, lbPair) returns (
+            bytes32 inherited
+        ) {
+            return inherited;
+        } catch {
+            return bytes32(0);
+        }
+    }
+
+    /// @dev Settings a keeper may act on.
+    function _keeperSettings(
+        BinKey calldata key
+    ) private view returns (BinSettings memory) {
+        bytes32 active = activeKeyHash(address(key.sickle), key.lbPair);
+        if (active != bytes32(0) && active != keccak256(abi.encode(key))) {
+            revert InactiveBinKey(active);
+        }
+        return getBinSettings(key);
+    }
+
+    /// @dev Owner writes only: a keeper must not choose the active key.
+    function _activate(
+        BinKey memory key,
+        bytes32 hash
+    ) private {
+        bytes32 slot = keccak256(abi.encode(key.sickle, key.lbPair));
+        if (activeKeys[slot] == hash) return;
+        activeKeys[slot] = hash;
+        emit BinKeyActivated(key);
     }
 
     /// @notice Whether burning this share balance returns at least one token.
@@ -239,26 +304,31 @@ contract BinSettingsRegistryV2 is Admin {
         bytes32 hash = keccak256(abi.encode(key));
         overridesPrevious[hash] = true;
         settingsMap[hash] = settings;
+        // Clearing what another key left behind is not a return to that key.
+        if (
+            settings.rangeHigh != 0
+                || activeKeyHash(address(key.sickle), key.lbPair) == bytes32(0)
+        ) _activate(key, hash);
         emit BinSettingsSet(key, settings);
     }
 
     function validateDepositFor(
         BinKey calldata key
     ) external view {
-        if (!getBinSettings(key).autoDeposit) revert AutoDepositNotSet();
+        if (!_keeperSettings(key).autoDeposit) revert AutoDepositNotSet();
     }
 
     function validateMinted(
         BinKey calldata key,
         uint256[] calldata ids
     ) external view {
-        _validateIds(getBinSettings(key), ids);
+        _validateIds(_keeperSettings(key), ids);
     }
 
     function validateHarvestFor(
         BinKey calldata key
     ) external view {
-        BinSettings memory settings = getBinSettings(key);
+        BinSettings memory settings = _keeperSettings(key);
         if (
             !settings.automateRewards
                 || settings.rewardConfig.rewardBehavior
@@ -269,7 +339,7 @@ contract BinSettingsRegistryV2 is Admin {
     function validateCompoundFor(
         BinKey calldata key
     ) external view {
-        BinSettings memory settings = getBinSettings(key);
+        BinSettings memory settings = _keeperSettings(key);
         if (
             !settings.automateRewards
                 || settings.rewardConfig.rewardBehavior
@@ -282,7 +352,7 @@ contract BinSettingsRegistryV2 is Admin {
         uint256[] calldata ids,
         uint256[] calldata amounts
     ) external view {
-        BinSettings memory settings = getBinSettings(key);
+        BinSettings memory settings = _keeperSettings(key);
         if (!settings.autoExit) revert AutoExitNotSet();
         _validateIds(settings, ids);
         _validateFullWithdrawal(key, settings, ids, amounts);
@@ -302,7 +372,7 @@ contract BinSettingsRegistryV2 is Admin {
         uint24 minActiveId,
         uint24 maxActiveId
     ) external view returns (uint64 shiftTarget) {
-        BinSettings memory settings = getBinSettings(key);
+        BinSettings memory settings = _keeperSettings(key);
         if (!settings.autoRebalance) revert AutoRebalanceNotSet();
         _validateIds(settings, ids);
         if (addLp.idSlippage > settings.maxIdSlippage) {
@@ -474,11 +544,37 @@ contract BinSettingsRegistryV2 is Admin {
                 uint24(shiftTarget >> 24), uint24(shiftTarget)
             );
         }
+        _requireVacant(key, mintedIds, mintedAmounts, low, high);
         bytes32 hash = keccak256(abi.encode(key));
         _materializePrevious(key, hash);
         settingsMap[hash].rangeLow = low;
         settingsMap[hash].rangeHigh = high;
         emit BinRangeUpdated(key, low, high);
+    }
+
+    /// @dev The old range was withdrawn before the mint, so any burnable
+    /// share beyond what was just minted belongs to bins the owner never put
+    /// under this consent. Minting next to them would merge the two; covering
+    /// them would hand them to the next keeper exit. `mintedIds` ascend, as
+    /// BinZapLib requires; other orders can only fail closed.
+    function _requireVacant(
+        BinKey calldata key,
+        uint256[] calldata mintedIds,
+        uint256[] calldata mintedAmounts,
+        uint256 low,
+        uint256 high
+    ) private view {
+        uint256 next;
+        for (uint256 id = low; id <= high; ++id) {
+            uint256 held = key.lbPair.balanceOf(address(key.sickle), id);
+            while (next < mintedIds.length && mintedIds[next] < id) ++next;
+            if (next < mintedIds.length && mintedIds[next] == id) {
+                held -= mintedAmounts[next];
+            }
+            if (isBurnable(key.lbPair, id, held)) {
+                revert RebalanceTargetOccupied(id);
+            }
+        }
     }
 
     /// @notice Owner rebalances choose a new relative shape. Keep future
@@ -496,6 +592,7 @@ contract BinSettingsRegistryV2 is Admin {
         (uint24 low, uint24 high) = _mintedRange(mintedIds, mintedAmounts);
         bytes32 hash = keccak256(abi.encode(key));
         _materializePrevious(key, hash);
+        _activate(key, hash);
         BinSettings storage settings = settingsMap[hash];
         settings.rangeLow = low;
         settings.rangeHigh = high;
@@ -521,6 +618,7 @@ contract BinSettingsRegistryV2 is Admin {
         (uint24 low, uint24 high) = _mintedRange(mintedIds, mintedAmounts);
         bytes32 hash = keccak256(abi.encode(key));
         _materializePrevious(key, hash);
+        _activate(key, hash);
         BinSettings storage settings = settingsMap[hash];
         if (settings.rangeHigh == 0) {
             // A full owner withdrawal clears automation consent. A later
@@ -571,6 +669,9 @@ contract BinSettingsRegistryV2 is Admin {
 
     /// @notice Preserve owner consent after a partial withdrawal, narrowing
     /// the range to bins that still hold shares. Clear it only when empty.
+    /// @dev Records the key as active only when the pair has none yet.
+    /// Withdrawing through a retired hook is not consent to it, and must not
+    /// revive the settings left there.
     function syncAfterOwnerWithdrawal(
         BinKey calldata key
     ) external {
@@ -580,6 +681,9 @@ contract BinSettingsRegistryV2 is Admin {
         }
         bytes32 hash = keccak256(abi.encode(key));
         _materializePrevious(key, hash);
+        if (activeKeyHash(address(key.sickle), key.lbPair) == bytes32(0)) {
+            _activate(key, hash);
+        }
         BinSettings storage settings = settingsMap[hash];
         uint256 low = type(uint24).max;
         uint256 high;

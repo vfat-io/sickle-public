@@ -11,8 +11,8 @@ import {
     NftPosition
 } from "contracts/interfaces/INftFarmConnector.sol";
 import {
-    ShadowV3GaugeClaim,
-    ShadowRewardBehavior
+    ShadowRewardBehavior,
+    ShadowRewardConversion
 } from "contracts/connectors/shadow/ShadowGaugeClaim.sol";
 
 struct ShadowClaimExtraData {
@@ -24,7 +24,7 @@ struct ShadowClaimExtraData {
     ShadowRewardBehavior behavior;
 }
 
-contract ShadowV3GaugeConnector is INftFarmConnector, ShadowV3GaugeClaim {
+contract ShadowV3GaugeConnector is INftFarmConnector, ShadowRewardConversion {
     function depositExistingNft(
         NftPosition calldata,
         bytes calldata // extraData
@@ -45,6 +45,8 @@ contract ShadowV3GaugeConnector is INftFarmConnector, ShadowV3GaugeClaim {
     ) external {
         ShadowClaimExtraData memory extra =
             abi.decode(extraData, (ShadowClaimExtraData));
+        // Both reward calls below can pay xShadow, so read the balance first.
+        uint256 xShadowBefore = _xShadowBalance();
         try IShadowNonfungiblePositionManager(address(position.nft)).getReward(
             position.tokenId, extra.claimTokens
         ) {
@@ -52,12 +54,10 @@ contract ShadowV3GaugeConnector is INftFarmConnector, ShadowV3GaugeClaim {
             // gauge is empty
         } catch { }
 
-        _claimGaugeRewards( // Claim from current gauge
-            position.farm.stakingContract,
-            position.tokenId,
-            extra.claimTokens,
-            extra.behavior
-        );
+        // Claim from current gauge
+        IShadowGaugeV3(position.farm.stakingContract)
+            .getReward(position.tokenId, extra.claimTokens);
+        _convertClaimedXShadow(xShadowBefore, extra.behavior);
 
         if (amount0Max > 0 || amount1Max > 0) {
             // Claim fees if applicable

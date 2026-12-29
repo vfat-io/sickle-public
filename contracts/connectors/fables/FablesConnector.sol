@@ -131,7 +131,7 @@ contract FablesConnector is
         PoolId poolId,
         int24 tickLower,
         int24 tickUpper
-    ) public pure returns (uint256) {
+    ) public pure override returns (uint256) {
         return uint256(keccak256(abi.encode(poolId, tickLower, tickUpper)));
     }
 

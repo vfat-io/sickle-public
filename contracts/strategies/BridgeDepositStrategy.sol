@@ -152,12 +152,14 @@ contract BridgeDepositStrategy is
         DepositMode mode;
         /// @dev Minimum tokens that must be delivered to the strategy for
         /// the deposit branch to proceed after reserving any native gas drop.
-        /// Set to 0 to disable the additional minimum check. A gas-drop
-        /// request still requires the delivered primary amount to leave a
-        /// nonzero deposit amount after any primary-token native gas drop is
-        /// reserved. If the adapter forwards fewer tokens than this bound
-        /// (bridge fee drift, FoT, under-delivery) the call falls back to a
-        /// direct transfer to the sickle owner.
+        /// If the adapter forwards fewer tokens than this bound (bridge fee
+        /// drift, FoT, under-delivery) the call falls back to a direct
+        /// transfer to the sickle owner and leaves the intent unused.
+        /// Required on every adapter path: 0 always falls back. The bridge
+        /// intent does not sign the delivered amount, so without a minimum
+        /// anyone could spend it by bridging dust with the public payload.
+        /// Only `depositFromSickleWithSignature`, which signs the exact
+        /// amount, and the owner's own `depositFromSickle` accept 0.
         uint256 minAmount;
         /// @dev Callback-chain native gas to leave for the Sickle owner,
         /// denominated in wei. Supported only when `token` is this chain's
@@ -451,7 +453,7 @@ contract BridgeDepositStrategy is
             _bridgeDepositFallback(token, amount, sickleOwner);
             return;
         }
-        if (_amountBelowMinimum(amount, params)) {
+        if (_deliveryBelowMinimum(amount, params)) {
             _bridgeDepositFallback(token, amount, sickleOwner);
             return;
         }
@@ -624,7 +626,7 @@ contract BridgeDepositStrategy is
         DepositParams calldata params,
         bytes32 intentId
     ) internal {
-        if (_amountBelowMinimum(amount, params)) {
+        if (_deliveryBelowMinimum(amount, params)) {
             _bridgeDepositFallback(token, amount, sickleOwner);
             return;
         }
@@ -641,20 +643,9 @@ contract BridgeDepositStrategy is
         DepositParams calldata params,
         bytes32 intentId
     ) internal {
-        if (nativeGasDrop > 0 && params.nativeGasDrop > 0) {
-            _bridgeDepositFallbackWithNativeGasDropToken(
-                token,
-                amount,
-                nativeGasDropToken,
-                nativeGasDrop,
-                sickleOwner
-            );
-            return;
-        }
         if (
-            _amountBelowMinimumWithNativeGasDropToken(
-                amount, params, nativeGasDrop
-            )
+            (nativeGasDrop > 0 && params.nativeGasDrop > 0)
+                || _deliveryBelowMinimum(amount, params)
         ) {
             _bridgeDepositFallbackWithNativeGasDropToken(
                 token,
@@ -949,36 +940,29 @@ contract BridgeDepositStrategy is
         return params.minAmount + params.nativeGasDrop;
     }
 
+    /// @dev Bound for a delivery through an adapter, where neither the amount
+    /// nor who sent it is signed. A zero minimum counts as unmet, so dust
+    /// cannot use the intent. A met one leaves a nonzero deposit after the
+    /// primary-token gas drop. Written not to overflow: a revert here would
+    /// block the delivery instead of refunding it.
+    function _deliveryBelowMinimum(
+        uint256 amount,
+        DepositParams memory params
+    ) internal pure returns (bool) {
+        return params.minAmount == 0 || amount < params.nativeGasDrop
+            || amount - params.nativeGasDrop < params.minAmount;
+    }
+
+    /// @dev Bound for a deposit whose signature names `amount`, where the
+    /// minimum is optional. A gas drop must still leave a nonzero deposit.
     function _amountBelowMinimum(
         uint256 amount,
         DepositParams memory params
     ) internal pure returns (bool) {
-        return _amountBelowMinimumWithNativeGasDropToken(amount, params, 0);
-    }
-
-    function _amountBelowMinimumWithNativeGasDropToken(
-        uint256 amount,
-        DepositParams memory params,
-        uint256 nativeGasDropTokenAmount
-    ) internal pure returns (bool) {
-        if (
-            _gasDropWouldLeaveNoDepositAmount(
-                amount, params, nativeGasDropTokenAmount
-            )
-        ) {
+        if (params.nativeGasDrop > 0 && amount <= params.nativeGasDrop) {
             return true;
         }
         return amount < _minimumDeliveredAmount(params);
-    }
-
-    function _gasDropWouldLeaveNoDepositAmount(
-        uint256 amount,
-        DepositParams memory params,
-        uint256 nativeGasDropTokenAmount
-    ) internal pure returns (bool) {
-        bool gasDropRequested =
-            params.nativeGasDrop > 0 || nativeGasDropTokenAmount > 0;
-        return gasDropRequested && amount <= params.nativeGasDrop;
     }
 
     function _reserveNativeGasDrop(

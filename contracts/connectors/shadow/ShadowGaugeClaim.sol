@@ -31,21 +31,25 @@ contract ShadowAddresses {
     address constant X33_ADAPTER = 0x9710E10A8f6FbA8C391606fee18614885684548d;
 }
 
-contract ShadowV3GaugeClaim is ShadowAddresses {
+contract ShadowRewardConversion is ShadowAddresses {
+    function _xShadowBalance() internal view returns (uint256) {
+        return IERC20(X_SHADOW).balanceOf(address(this));
+    }
+
     // Shadow rewards are in xShadow, which is not transferable.
     // When claiming, there are three options:
     // 1. Exit to Shadow (50% penalty)
     // 2. Deposit into X33 (no penalty)
     // 3. Keep in xShadow on Sickle
     // This function supports all three options.
-    function _claimGaugeRewards(
-        address gauge,
-        uint256 tokenId,
-        address[] memory rewardTokens,
+    // It applies the choice only to what arrived since `balanceBefore`, which
+    // must be read before the first reward call. xShadow kept by an earlier
+    // claim is the owner's and exiting it would burn half of it.
+    function _convertClaimedXShadow(
+        uint256 balanceBefore,
         ShadowRewardBehavior behavior
     ) internal {
-        IShadowGaugeV3(gauge).getReward(tokenId, rewardTokens);
-        uint256 rewards = IERC20(X_SHADOW).balanceOf(address(this));
+        uint256 rewards = _xShadowBalance() - balanceBefore;
         if (rewards > 0) {
             if (behavior == ShadowRewardBehavior.X33) {
                 IERC20(X_SHADOW).approve(X33_ADAPTER, rewards);
@@ -57,21 +61,27 @@ contract ShadowV3GaugeClaim is ShadowAddresses {
     }
 }
 
-contract ShadowV2GaugeClaim is ShadowAddresses {
+contract ShadowV3GaugeClaim is ShadowRewardConversion {
+    function _claimGaugeRewards(
+        address gauge,
+        uint256 tokenId,
+        address[] memory rewardTokens,
+        ShadowRewardBehavior behavior
+    ) internal {
+        uint256 xShadowBefore = _xShadowBalance();
+        IShadowGaugeV3(gauge).getReward(tokenId, rewardTokens);
+        _convertClaimedXShadow(xShadowBefore, behavior);
+    }
+}
+
+contract ShadowV2GaugeClaim is ShadowRewardConversion {
     function _claimGaugeRewards(
         address gauge,
         address[] memory rewardTokens,
         ShadowRewardBehavior behavior
     ) internal {
+        uint256 xShadowBefore = _xShadowBalance();
         INuriGauge(gauge).getReward(address(this), rewardTokens);
-        uint256 rewards = IERC20(X_SHADOW).balanceOf(address(this));
-        if (rewards > 0) {
-            if (behavior == ShadowRewardBehavior.X33) {
-                IERC20(X_SHADOW).approve(X33_ADAPTER, rewards);
-                IX33(X33_ADAPTER).deposit(rewards, address(this));
-            } else if (behavior == ShadowRewardBehavior.Exit) {
-                IXShadow(X_SHADOW).exit(rewards);
-            } // else keep in xShadow on Sickle
-        }
+        _convertClaimedXShadow(xShadowBefore, behavior);
     }
 }

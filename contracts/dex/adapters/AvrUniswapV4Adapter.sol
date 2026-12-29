@@ -99,6 +99,10 @@ contract AvrUniswapV4Adapter is UniswapV4ArcAdapter, AvrPoolIdentity {
             )
         );
 
+        (uint160 unspent,,) = IAllowanceTransfer(PERMIT2)
+            .allowance(msg.sender, step.tokenIn, step.router);
+        if (unspent != 0) revert PartialFill();
+
         _permit(step.router, step.tokenIn, 0, 0);
         if (!fixedAllowance) _adapterApprove(step.tokenIn, PERMIT2, 0);
         return 0;
